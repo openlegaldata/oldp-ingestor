@@ -47,7 +47,9 @@ Document IDs are extracted via regex: `/document/([A-Z0-9]+)/`
 Wait selectors: `.result-list-entry`, `.result-list__entry`,
 `.result-list-item`, `.result-list__title`, `.no-results-body`,
 `.docLayoutText`, `.jportal-content` (timeout 30s; Hamburg overrides to
-60s for its slower portal renders).
+60s for its slower portal renders). After a search the provider also waits
+for the empty-result marker `#searchhits:has-text('keine Treffer')`
+(`NO_HITS_SELECTOR`); `#searchhits` only exists once a search ran.
 
 ## Case Detail
 
@@ -118,18 +120,50 @@ Date filtering is server-side via Playwright extended search form. When
 2. Clicks "Erweiterte Suche" (`span.extended-search__label`) to reveal date fields
 3. Fills `#DatumInputFrom` / `#DatumInputTo` with DD.MM.YYYY values (converted from ISO)
 4. Submits the search form — the portal returns only matching results
+   (the SPA sends `searches: [{"id": "Datum", "value": "01.10.2026 bis 31.10.2026"}]`,
+   or `"ab 01.10.2026"` without an end date)
+5. If the search matched nothing ("Ihre Suche ergab keine Treffer."), stops
+   there: an empty window is a normal `ok` run with 0 cases
+6. Otherwise clicks the court-decision category in the sidebar
+   (`#categories_select_Rechtsprechung`; Hessen: `#categories_select_LaReDa`,
+   `DECISION_CATEGORY`). This re-runs the search with
+   `filters: {CATEGORY: ["Rechtsprechung"]}`, keeps the date filter, and
+   pagination stays inside it. Without it the listing also holds laws,
+   gazettes and administrative rules (juris-mv, October 2026: 13 decisions
+   among 209 hits), each of which cost a document page load before being
+   dropped for lacking a court.
 
 All 10 state subclasses inherit this behavior from `JurisCaseProvider`.
+
+### Lookback window
+
+The portals publish decisions weeks to months after the decision date.
+Decisions per decision month across all 10 portals, counted on 2026-11-29:
+
+| Jul | Aug | Sep | Oct | Nov 1–15 | Nov 16–29 |
+|---|---|---|---|---|---|
+| 475 | 419 | 367 | 281 | 64 | 34 |
+
+A 7-day `--date-from` window therefore caught only a small fraction (prod
+had ingested 250 juris cases in total from May to November 2026).
+`LOOKBACK_DAYS = 90` makes `scripts/ingest.sh` search the last 90 days on
+every run. Decisions already in OLDP are fetched again and skipped with
+409. Fetching costs about 2 s per decision (juris-mv, 13 decisions: 32 s),
+so the busiest portals take about 5 minutes per weekly run.
 
 ### Search retries and source errors
 
 Loading and submitting the extended search is retried up to
 `SEARCH_ATTEMPTS` (3) times with a fresh page, pausing
-`SEARCH_RETRY_DELAY × attempt` seconds (30s, 60s) between attempts. From
-June to November 2026 seven portals (he, hh, mv, rlp, sa, sl, th) timed out
-before any results rendered on roughly every other weekly run. If every
+`SEARCH_RETRY_DELAY × attempt` seconds (30s, 60s) between attempts. If every
 attempt fails, the failure is recorded via `record_source_error()` and the run
 is reported as `partial` rather than `ok`.
+
+From June to November 2026 the hh, mv, rlp, sa, sl and th runs (and some he
+and sh runs) "timed out before any results rendered". Nearly all of these
+were weeks without new hits: the empty-result page was not recognised, so
+the wait ran out. Genuine transient failures (`Page.goto` timeout, date
+fields not rendered) also occur on prod and are what the retries are for.
 
 ## Known Quirks
 
