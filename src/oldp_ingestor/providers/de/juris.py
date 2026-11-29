@@ -54,6 +54,13 @@ def _transient_playwright_errors() -> tuple[type[BaseException], ...]:
         return (ConnectionError, TimeoutError, OSError)
 
 
+# Page predicate for SPA pagination: true once the result list shows a
+# document link that was not on the previous page (``arg``: its IDs).
+_NEW_LISTING_JS = r"""prev => [...document.querySelectorAll('a[href*="/document/"]')]
+    .map(a => (a.getAttribute('href').match(/\/document\/([A-Z0-9]+)\//) || [])[1])
+    .some(id => id && !prev.includes(id))"""
+
+
 # Info table selectors
 _INFO_LABELS = {
     "Gericht": "court_name",
@@ -300,8 +307,10 @@ class JurisCaseProvider(LookupMixin, PlaywrightBaseClient, CaseProvider):
             self._search_submitted = True
 
             # Yield page 1
+            total_hits = self._hit_count(page)
             html = page.content()
             ids = list(set(re.findall(r"/document/([A-Z0-9]+)/", html)))
+            collected = set(ids)
             page_dates = self._extract_dates_from_listing(html)
             yield ids, page_dates
 
@@ -317,8 +326,13 @@ class JurisCaseProvider(LookupMixin, PlaywrightBaseClient, CaseProvider):
 
                 try:
                     next_btns.first.click()
-                    time.sleep(2)  # SPA needs time to re-render
                     page.wait_for_load_state("networkidle", timeout=30000)
+                    # The SPA swaps the list in place; reading it before the
+                    # next page rendered found no IDs and silently ended the
+                    # run (juris-bb, 2026-11-29: 75 of 165 decisions).
+                    page.wait_for_function(
+                        _NEW_LISTING_JS, arg=ids, timeout=self.SPA_TIMEOUT
+                    )
                 except transient_errors as exc:
                     # Pagination step failed mid-run. Keep what we already
                     # yielded and stop cleanly.
@@ -337,11 +351,30 @@ class JurisCaseProvider(LookupMixin, PlaywrightBaseClient, CaseProvider):
                 page_num += 1
                 html = page.content()
                 ids = list(set(re.findall(r"/document/([A-Z0-9]+)/", html)))
+                collected.update(ids)
                 page_dates = self._extract_dates_from_listing(html)
                 yield ids, page_dates
+
+            if total_hits is not None and len(collected) < total_hits:
+                logger.warning(
+                    "Juris listing for %s ended after %d of %d hits (%d pages)",
+                    search_url,
+                    len(collected),
+                    total_hits,
+                    page_num,
+                )
         finally:
             if page is not None:
                 page.close()
+
+    @staticmethod
+    def _hit_count(page) -> int | None:
+        """Total hits the portal reports (``#searchhits``: "165 Treffer")."""
+        hits = page.locator("#searchhits")
+        if hits.count() == 0:
+            return None
+        match = re.match(r"\s*([\d.]+)\s+Treffer", hits.inner_text())
+        return int(match.group(1).replace(".", "")) if match else None
 
     def _open_search_results(self, page, search_url: str) -> None:
         """Load the search page, fill the date range and submit it.

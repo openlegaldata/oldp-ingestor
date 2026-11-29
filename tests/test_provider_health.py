@@ -391,13 +391,22 @@ class _FakeSearchLocator:
         if self.selector.startswith("#categories_select_"):
             name = self.selector.removeprefix("#categories_select_")
             return int(name in self.page.categories)
-        return 0  # no "next" button
+        if self.selector == "#searchhits":
+            return int(self.page.hits_text is not None)
+        if "next" in self.selector:
+            return int(self.page.index < len(self.page.pages) - 1)
+        return 0
+
+    def inner_text(self):
+        return self.page.hits_text
 
     def wait_for(self, timeout=None):
         self.page.calls.append(("wait_for", self.selector))
 
     def click(self):
         self.page.calls.append(("click", self.selector))
+        if "next" in self.selector:
+            self.page.index += 1
 
     def fill(self, value):
         self.page.calls.append(("fill", self.selector, value))
@@ -406,9 +415,19 @@ class _FakeSearchLocator:
 class _FakeSearchPage:
     """Records what ``_open_search_results`` does on a Playwright page."""
 
-    def __init__(self, *, no_hits=False, categories=("Rechtsprechung",)):
+    def __init__(
+        self,
+        *,
+        no_hits=False,
+        categories=("Rechtsprechung",),
+        pages=(("DOC1",),),
+        hits_text=None,
+    ):
         self.no_hits = no_hits
         self.categories = categories
+        self.pages = pages  # doc IDs per result page; "next" advances
+        self.index = 0
+        self.hits_text = hits_text
         self.calls = []
 
     def goto(self, url, timeout=None):
@@ -428,10 +447,15 @@ class _FakeSearchPage:
         yield
         self.calls.append(("search_response",))
 
+    def wait_for_function(self, expression, arg=None, timeout=None):
+        self.calls.append(("wait_for_function", sorted(arg)))
+
     def content(self):
         if self.no_hits:
             return '<span id="searchhits">Ihre Suche ergab keine Treffer.</span>'
-        return '<a href="/bsbe/document/DOC1/">x</a>'
+        return "".join(
+            f'<a href="/bsbe/document/{d}/">x</a>' for d in self.pages[self.index]
+        )
 
     def close(self):
         pass
@@ -441,12 +465,8 @@ def _clicks(page):
     return [c[1] for c in page.calls if c[0] == "click"]
 
 
-def test_juris_empty_search_is_not_a_source_error(monkeypatch):
-    """Regression: prod 2026-10..11 juris-hh/mv/rlp/sa/sl/th waited out the
-    SPA timeout on weeks without new hits and reported a source error."""
+def _provider_on(monkeypatch, page):
     from oldp_ingestor.providers.de.juris import BbBeCaseProvider
-
-    page = _FakeSearchPage(no_hits=True)
 
     class FakeContext:
         def new_page(self):
@@ -457,7 +477,14 @@ def test_juris_empty_search_is_not_a_source_error(monkeypatch):
         "_ensure_browser",
         lambda self: setattr(self, "_context", FakeContext()),
     )
-    provider = BbBeCaseProvider(date_from="2026-11-28", request_delay=0)
+    return BbBeCaseProvider(date_from="2026-11-28", request_delay=0)
+
+
+def test_juris_empty_search_is_not_a_source_error(monkeypatch):
+    """Regression: prod 2026-10..11 juris-hh/mv/rlp/sa/sl/th waited out the
+    SPA timeout on weeks without new hits and reported a source error."""
+    page = _FakeSearchPage(no_hits=True)
+    provider = _provider_on(monkeypatch, page)
 
     pages = list(provider._submit_search_with_dates())
 
@@ -467,6 +494,33 @@ def test_juris_empty_search_is_not_a_source_error(monkeypatch):
     assert provider.NO_HITS_SELECTOR in waits[-1]
     # Nothing to filter: the category is not clicked on an empty search.
     assert not any("categories_select_" in c for c in _clicks(page))
+
+
+def test_juris_pagination_waits_for_the_next_listing(monkeypatch, caplog):
+    """Regression: juris-bb read page 4 before it rendered, found no IDs and
+    stopped at 75 of 165 decisions without a warning."""
+    page = _FakeSearchPage(
+        pages=(("A1", "A2"), ("B1", "B2"), ("C1",)), hits_text="5 Treffer"
+    )
+    provider = _provider_on(monkeypatch, page)
+
+    with caplog.at_level("WARNING"):
+        pages = list(provider._submit_search_with_dates())
+
+    assert [sorted(ids) for ids, _ in pages] == [["A1", "A2"], ["B1", "B2"], ["C1"]]
+    waits = [c[1] for c in page.calls if c[0] == "wait_for_function"]
+    assert waits == [["A1", "A2"], ["B1", "B2"]]
+    assert "ended after" not in caplog.text
+
+
+def test_juris_listing_shortfall_is_logged(monkeypatch, caplog):
+    page = _FakeSearchPage(pages=(("A1", "A2"),), hits_text="1.165 Treffer")
+    provider = _provider_on(monkeypatch, page)
+
+    with caplog.at_level("WARNING"):
+        list(provider._submit_search_with_dates())
+
+    assert "ended after 2 of 1165 hits" in caplog.text
 
 
 def test_juris_search_selects_decision_category():

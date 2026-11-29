@@ -133,6 +133,13 @@ Date filtering is server-side via Playwright extended search form. When
    among 209 hits), each of which cost a document page load before being
    dropped for lacking a court.
 
+Further result pages are read by clicking the SPA's "next" button. After
+each click the provider waits until the list shows document links that were
+not on the previous page (`_NEW_LISTING_JS`), so a slow render can't be
+mistaken for the last page. At the end it compares the collected IDs with
+the portal's hit count (`#searchhits`, e.g. "165 Treffer") and logs a
+warning if any are missing.
+
 All 10 state subclasses inherit this behavior from `JurisCaseProvider`.
 
 ### Lookback window
