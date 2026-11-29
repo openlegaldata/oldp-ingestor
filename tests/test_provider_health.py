@@ -6,11 +6,13 @@ Covers:
 - RIS legislation list items are expressions with ``exampleOfWork``.
 - Source errors (search endpoint down, SPA never rendered) mark the run as
   ``partial`` instead of a clean ``ok`` with zero cases.
-- Juris extended-search retries.
+- Juris extended-search retries, empty result pages and the court-decision
+  category filter.
 - Per-provider ``LOOKBACK_DAYS`` exposed via the capability registry.
 - NS stops paginating once results are older than ``date_from``.
 """
 
+import contextlib
 import json
 import os
 
@@ -368,6 +370,202 @@ def test_juris_search_gives_up_and_records_source_error(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# Juris empty results and decision category
+# ---------------------------------------------------------------------------
+
+
+class _FakeSearchLocator:
+    def __init__(self, page, selector):
+        self.page = page
+        self.selector = selector
+
+    @property
+    def first(self):
+        return self
+
+    def count(self):
+        from oldp_ingestor.providers.de.juris import JurisCaseProvider
+
+        if self.selector == JurisCaseProvider.NO_HITS_SELECTOR:
+            return int(self.page.no_hits)
+        if self.selector.startswith("#categories_select_"):
+            name = self.selector.removeprefix("#categories_select_")
+            return int(name in self.page.categories)
+        if self.selector == "#searchhits":
+            return int(self.page.hits_text is not None)
+        if "next" in self.selector:
+            return int(self.page.index < len(self.page.pages) - 1)
+        return 0
+
+    def inner_text(self):
+        return self.page.hits_text
+
+    def wait_for(self, timeout=None):
+        self.page.calls.append(("wait_for", self.selector))
+
+    def click(self):
+        self.page.calls.append(("click", self.selector))
+        if "next" in self.selector:
+            self.page.index += 1
+
+    def fill(self, value):
+        self.page.calls.append(("fill", self.selector, value))
+
+
+class _FakeSearchPage:
+    """Records what ``_open_search_results`` does on a Playwright page."""
+
+    def __init__(
+        self,
+        *,
+        no_hits=False,
+        categories=("Rechtsprechung",),
+        pages=(("DOC1",),),
+        hits_text=None,
+    ):
+        self.no_hits = no_hits
+        self.categories = categories
+        self.pages = pages  # doc IDs per result page; "next" advances
+        self.index = 0
+        self.hits_text = hits_text
+        self.calls = []
+
+    def goto(self, url, timeout=None):
+        self.calls.append(("goto", url))
+
+    def wait_for_load_state(self, state, timeout=None):
+        pass
+
+    def wait_for_selector(self, selector, timeout=None):
+        self.calls.append(("wait", selector))
+
+    def locator(self, selector):
+        return _FakeSearchLocator(self, selector)
+
+    @contextlib.contextmanager
+    def expect_response(self, predicate, timeout=None):
+        yield
+        self.calls.append(("search_response",))
+
+    def wait_for_function(self, expression, arg=None, timeout=None):
+        self.calls.append(("wait_for_function", sorted(arg)))
+
+    def content(self):
+        if self.no_hits:
+            return '<span id="searchhits">Ihre Suche ergab keine Treffer.</span>'
+        return "".join(
+            f'<a href="/bsbe/document/{d}/">x</a>' for d in self.pages[self.index]
+        )
+
+    def close(self):
+        pass
+
+
+def _clicks(page):
+    return [c[1] for c in page.calls if c[0] == "click"]
+
+
+def _provider_on(monkeypatch, page):
+    from oldp_ingestor.providers.de.juris import BbBeCaseProvider
+
+    class FakeContext:
+        def new_page(self):
+            return page
+
+    monkeypatch.setattr(
+        BbBeCaseProvider,
+        "_ensure_browser",
+        lambda self: setattr(self, "_context", FakeContext()),
+    )
+    return BbBeCaseProvider(date_from="2026-11-28", request_delay=0)
+
+
+def test_juris_empty_search_is_not_a_source_error(monkeypatch):
+    """Regression: prod 2026-10..11 juris-hh/mv/rlp/sa/sl/th waited out the
+    SPA timeout on weeks without new hits and reported a source error."""
+    page = _FakeSearchPage(no_hits=True)
+    provider = _provider_on(monkeypatch, page)
+
+    pages = list(provider._submit_search_with_dates())
+
+    assert pages == [([], [])]
+    assert provider.source_errors == 0
+    waits = [c[1] for c in page.calls if c[0] == "wait"]
+    assert provider.NO_HITS_SELECTOR in waits[-1]
+    # Nothing to filter: the category is not clicked on an empty search.
+    assert not any("categories_select_" in c for c in _clicks(page))
+
+
+def test_juris_pagination_waits_for_the_next_listing(monkeypatch, caplog):
+    """Regression: juris-bb read page 4 before it rendered, found no IDs and
+    stopped at 75 of 165 decisions without a warning."""
+    page = _FakeSearchPage(
+        pages=(("A1", "A2"), ("B1", "B2"), ("C1",)), hits_text="5 Treffer"
+    )
+    provider = _provider_on(monkeypatch, page)
+
+    with caplog.at_level("WARNING"):
+        pages = list(provider._submit_search_with_dates())
+
+    assert [sorted(ids) for ids, _ in pages] == [["A1", "A2"], ["B1", "B2"], ["C1"]]
+    waits = [c[1] for c in page.calls if c[0] == "wait_for_function"]
+    assert waits == [["A1", "A2"], ["B1", "B2"]]
+    assert "ended after" not in caplog.text
+
+
+def test_juris_listing_shortfall_is_logged(monkeypatch, caplog):
+    page = _FakeSearchPage(pages=(("A1", "A2"),), hits_text="1.165 Treffer")
+    provider = _provider_on(monkeypatch, page)
+
+    with caplog.at_level("WARNING"):
+        list(provider._submit_search_with_dates())
+
+    assert "ended after 2 of 1165 hits" in caplog.text
+
+
+def test_juris_search_selects_decision_category():
+    from oldp_ingestor.providers.de.juris import BbBeCaseProvider
+
+    page = _FakeSearchPage()
+    provider = BbBeCaseProvider(date_from="2026-10-01", request_delay=0)
+
+    provider._open_search_results(page, provider.BASE_URL + "/search")
+
+    assert _clicks(page)[-1] == "#categories_select_Rechtsprechung"
+    # Waits for the re-run search and the selected state before reading.
+    assert ("search_response",) in page.calls
+    assert (
+        "wait_for",
+        "#categories_select_Rechtsprechung.bscategories__link--selected",
+    ) in page.calls
+    assert page.calls[-1][0] == "wait"
+
+
+def test_juris_hessen_uses_lareda_category():
+    from oldp_ingestor.providers.de.juris import HeCaseProvider
+
+    page = _FakeSearchPage(categories=("LaReDa",))
+    provider = HeCaseProvider(date_from="2026-10-01", request_delay=0)
+
+    provider._open_search_results(page, provider.BASE_URL + "/search")
+
+    assert _clicks(page)[-1] == "#categories_select_LaReDa"
+
+
+def test_juris_missing_category_keeps_all_hits(caplog):
+    from oldp_ingestor.providers.de.juris import BbBeCaseProvider
+
+    page = _FakeSearchPage(categories=())
+    provider = BbBeCaseProvider(date_from="2026-10-01", request_delay=0)
+
+    with caplog.at_level("WARNING"):
+        provider._open_search_results(page, provider.BASE_URL + "/search")
+
+    assert not any("categories_select_" in c for c in _clicks(page))
+    assert "not found" in caplog.text
+
+
+# ---------------------------------------------------------------------------
 # Lookback windows
 # ---------------------------------------------------------------------------
 
@@ -379,6 +577,8 @@ def test_registry_exposes_lookback_days():
     assert caps["sn-verfgh"]["lookback_days"] == 90
     assert caps["sn"]["lookback_days"] == 90
     assert caps["ns"]["lookback_days"] == 60
+    for name in registry.juris_case_classes():
+        assert caps[name]["lookback_days"] == 90, name
     # Providers without an explicit window use the wrapper default.
     assert caps["by"]["lookback_days"] is None
 

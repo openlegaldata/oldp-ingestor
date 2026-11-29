@@ -54,6 +54,13 @@ def _transient_playwright_errors() -> tuple[type[BaseException], ...]:
         return (ConnectionError, TimeoutError, OSError)
 
 
+# Page predicate for SPA pagination: true once the result list shows a
+# document link that was not on the previous page (``arg``: its IDs).
+_NEW_LISTING_JS = r"""prev => [...document.querySelectorAll('a[href*="/document/"]')]
+    .map(a => (a.getAttribute('href').match(/\/document\/([A-Z0-9]+)\//) || [])[1])
+    .some(id => id && !prev.includes(id))"""
+
+
 # Info table selectors
 _INFO_LABELS = {
     "Gericht": "court_name",
@@ -102,16 +109,35 @@ class JurisCaseProvider(LookupMixin, PlaywrightBaseClient, CaseProvider):
     # Selector list includes both legacy class names (single-hyphen: kept for
     # safety / older bundles) and the modern BEM-style class names actually
     # emitted by the current juris bundle (V08_30_00, identical for all 10
-    # states): ``.result-list__entry``, ``.result-list-item``, plus
-    # ``.no-results-body`` so empty-result pages resolve fast instead of
-    # timing out. ``.docLayoutText`` / ``.jportal-content`` are the
-    # detail-page anchors. Extending here keeps the base class working
+    # states): ``.result-list__entry``, ``.result-list-item``.
+    # ``.docLayoutText`` / ``.jportal-content`` are the detail-page anchors.
+    # ``.no-results-body`` is legacy; empty searches are detected via
+    # :attr:`NO_HITS_SELECTOR`. Extending here keeps the base class working
     # for every state subclass — backwards compatible by construction.
     WAIT_SELECTOR: str = (
         ".result-list-entry, .result-list__entry, .result-list-item, "
         ".result-list__title, .no-results-body, "
         ".docLayoutText, .jportal-content"
     )
+    # Rendered instead of a result list when the search matched nothing
+    # (bundle V08_37: ``<span id="searchhits">Ihre Suche ergab keine
+    # Treffer.</span>``; ``#searchhits`` does not exist before a search).
+    # Without it an empty date window waited out SPA_TIMEOUT on every
+    # attempt and was reported as a source error: prod 2026-10..11, the
+    # juris-hh/mv/rlp/sa/sl/th "timeouts" were all weeks without new hits.
+    NO_HITS_SELECTOR: str = "#searchhits:has-text('keine Treffer')"
+    # Sidebar category holding court decisions (``#categories_select_<id>``).
+    # The date search spans every category (laws, gazettes, ...): on
+    # juris-mv only 13 of 209 hits dated 2026-10 were decisions, and each
+    # other hit cost a document page load before being discarded. Hessen
+    # names the category "LaReDa".
+    DECISION_CATEGORY: str = "Rechtsprechung"
+    # The portals publish decisions weeks to months after the decision
+    # date, so a 7-day ``--date-from`` window misses most of them. Counts
+    # on 2026-11-29 by decision month (all 10 portals): Jul 475, Aug 419,
+    # Sep 367, Oct 281, Nov 1-15 64. Prod had ingested 250 juris cases in
+    # total since 2026-05.
+    LOOKBACK_DAYS = 90
     # Timeout for SPA rendering (ms). 15s was too tight: prod 2026-05-28..06-04
     # saw juris-he/mv/rlp/sa/th repeatedly time out on the post-submit
     # ``wait_for_selector`` while the portal API was still returning the
@@ -120,9 +146,10 @@ class JurisCaseProvider(LookupMixin, PlaywrightBaseClient, CaseProvider):
     # path slower (selector resolves the moment results render).
     SPA_TIMEOUT: int = 30000
     # Attempts for loading + submitting the extended search before giving up.
-    # Prod 2026-06..11: juris-he/hh/mv/rlp/sa/sl/th timed out on roughly
-    # every other weekly run before any results rendered, which threw away
-    # the whole week. A fresh page after a short pause usually clears it.
+    # Prod sees occasional transient failures (``Page.goto`` timeout, date
+    # fields not rendered); a fresh page after a short pause usually clears
+    # it. (Most "timeouts" before 2026-11 were empty weeks, see
+    # NO_HITS_SELECTOR.)
     SEARCH_ATTEMPTS: int = 3
     # Seconds to wait between search attempts (multiplied by attempt number).
     SEARCH_RETRY_DELAY: float = 30.0
@@ -280,8 +307,10 @@ class JurisCaseProvider(LookupMixin, PlaywrightBaseClient, CaseProvider):
             self._search_submitted = True
 
             # Yield page 1
+            total_hits = self._hit_count(page)
             html = page.content()
             ids = list(set(re.findall(r"/document/([A-Z0-9]+)/", html)))
+            collected = set(ids)
             page_dates = self._extract_dates_from_listing(html)
             yield ids, page_dates
 
@@ -297,8 +326,13 @@ class JurisCaseProvider(LookupMixin, PlaywrightBaseClient, CaseProvider):
 
                 try:
                     next_btns.first.click()
-                    time.sleep(2)  # SPA needs time to re-render
                     page.wait_for_load_state("networkidle", timeout=30000)
+                    # The SPA swaps the list in place; reading it before the
+                    # next page rendered found no IDs and silently ended the
+                    # run (juris-bb, 2026-11-29: 75 of 165 decisions).
+                    page.wait_for_function(
+                        _NEW_LISTING_JS, arg=ids, timeout=self.SPA_TIMEOUT
+                    )
                 except transient_errors as exc:
                     # Pagination step failed mid-run. Keep what we already
                     # yielded and stop cleanly.
@@ -317,11 +351,30 @@ class JurisCaseProvider(LookupMixin, PlaywrightBaseClient, CaseProvider):
                 page_num += 1
                 html = page.content()
                 ids = list(set(re.findall(r"/document/([A-Z0-9]+)/", html)))
+                collected.update(ids)
                 page_dates = self._extract_dates_from_listing(html)
                 yield ids, page_dates
+
+            if total_hits is not None and len(collected) < total_hits:
+                logger.warning(
+                    "Juris listing for %s ended after %d of %d hits (%d pages)",
+                    search_url,
+                    len(collected),
+                    total_hits,
+                    page_num,
+                )
         finally:
             if page is not None:
                 page.close()
+
+    @staticmethod
+    def _hit_count(page) -> int | None:
+        """Total hits the portal reports (``#searchhits``: "165 Treffer")."""
+        hits = page.locator("#searchhits")
+        if hits.count() == 0:
+            return None
+        match = re.match(r"\s*([\d.]+)\s+Treffer", hits.inner_text())
+        return int(match.group(1).replace(".", "")) if match else None
 
     def _open_search_results(self, page, search_url: str) -> None:
         """Load the search page, fill the date range and submit it.
@@ -355,7 +408,43 @@ class JurisCaseProvider(LookupMixin, PlaywrightBaseClient, CaseProvider):
             'button:has-text("Suchen"), .search-form__button'
         ).first
         submit_btn.click()
-        page.wait_for_selector(self.WAIT_SELECTOR, timeout=self.SPA_TIMEOUT)
+        results_selector = f"{self.WAIT_SELECTOR}, {self.NO_HITS_SELECTOR}"
+        page.wait_for_selector(results_selector, timeout=self.SPA_TIMEOUT)
+        if self._has_no_hits(page):
+            logger.info("Juris search on %s matched no documents", search_url)
+            return
+        self._select_decision_category(page, results_selector)
+
+    def _has_no_hits(self, page) -> bool:
+        return page.locator(self.NO_HITS_SELECTOR).count() > 0
+
+    def _select_decision_category(self, page, results_selector: str) -> None:
+        """Restrict the rendered result list to court decisions.
+
+        Clicking the sidebar category re-runs the search with
+        ``filters: {CATEGORY: ["Rechtsprechung"]}`` and keeps the date
+        filter; SPA pagination stays within it. If the portal has no such
+        category, all hits stay listed (non-decisions are dropped later
+        because they have no court).
+        """
+        category_id = f"categories_select_{self.DECISION_CATEGORY}"
+        link = page.locator(f"#{category_id}")
+        if link.count() == 0:
+            logger.warning(
+                "Juris category %r not found on %s — listing all categories",
+                self.DECISION_CATEGORY,
+                self.BASE_URL,
+            )
+            return
+        with page.expect_response(
+            lambda r: "/recherche3/search" in r.url, timeout=self.SPA_TIMEOUT
+        ):
+            link.click()
+        page.locator(f"#{category_id}.bscategories__link--selected").wait_for(
+            timeout=self.SPA_TIMEOUT
+        )
+        page.wait_for_load_state("networkidle", timeout=self.SPA_TIMEOUT)
+        page.wait_for_selector(results_selector, timeout=self.SPA_TIMEOUT)
 
     @staticmethod
     def _extract_dates_from_listing(html: str) -> list[str]:
@@ -988,6 +1077,8 @@ class HeCaseProvider(JurisCaseProvider):
         "homepage": "https://www.lareda.hessenrecht.hessen.de",
     }
     LOOKUP_STATE_IDS = (9,)
+    # Hessen's decision category is "LaReDa" (Landesrechtsprechungsdatenbank).
+    DECISION_CATEGORY = "LaReDa"
 
 
 class ThCaseProvider(JurisCaseProvider):

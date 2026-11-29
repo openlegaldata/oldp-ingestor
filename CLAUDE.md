@@ -289,7 +289,7 @@ make ingest-all                    # run all providers
 8. **Late publishers need `LOOKBACK_DAYS`**: `scripts/ingest.sh` derives
    `--date-from` from a rolling window (default 7 days). Providers whose source
    publishes weeks after the decision date set a class-level `LOOKBACK_DAYS`
-   (currently ns 60, sn 90, sn-verfgh 90), exposed via `oldp-ingestor providers`
+   (currently ns 60, sn 90, sn-verfgh 90, juris-* 90), exposed via `oldp-ingestor providers`
    as `lookback_days`. `INGEST_WINDOW_DAYS` still overrides both.
 9. **The Docker image installs from `uv.lock`**: the Dockerfile builds the
    image from `uv export --locked` (hash-checked) and then installs the wheel
