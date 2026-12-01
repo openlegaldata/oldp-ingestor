@@ -577,10 +577,16 @@ def test_registry_exposes_lookback_days():
     assert caps["sn-verfgh"]["lookback_days"] == 90
     assert caps["sn"]["lookback_days"] == 90
     assert caps["ns"]["lookback_days"] == 60
+    # Federal courts publish weeks to months after the decision date.
+    assert caps["ris"]["lookback_days"] == 90
+    assert caps["rii"]["lookback_days"] == 90
     for name in registry.juris_case_classes():
         assert caps[name]["lookback_days"] == 90, name
     # Providers without an explicit window use the wrapper default.
     assert caps["by"]["lookback_days"] is None
+    # The laws provider of the same name keeps the default.
+    laws = registry.capabilities("laws")["laws"]
+    assert laws["ris"]["lookback_days"] is None
 
 
 # ---------------------------------------------------------------------------

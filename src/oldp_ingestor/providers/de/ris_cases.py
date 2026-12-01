@@ -99,6 +99,13 @@ class RISCaseProvider(LookupMixin, RISBaseClient, CaseProvider):
         proxy: Optional HTTP proxy URL (e.g. ``"http://user:pass@host:port"``).
     """
 
+    # The federal courts publish weeks to months after the decision date
+    # (2026-12-01: RIS listed 70 decisions dated November, 218 dated October,
+    # against ~350 a month once complete). With the 7-day default the cron
+    # run saw almost none of them: from March to September 2026 OLDP got
+    # 3-67 federal decisions a month out of 300-420.
+    LOOKBACK_DAYS = 90
+
     SOURCE = {
         "name": "Rechtsinformationssystem des Bundes (RIS)",
         "homepage": BASE_URL,
