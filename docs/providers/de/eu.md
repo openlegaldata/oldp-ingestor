@@ -29,10 +29,11 @@ The CELLAR SPARQL endpoint is queried for ECLI identifiers using the CDM ontolog
 ```sparql
 PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>
 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
-SELECT DISTINCT ?ecli ?date
+SELECT DISTINCT ?ecli ?date ?celex
 WHERE {
   ?work cdm:case-law_ecli ?ecli .
   ?work cdm:work_date_document ?date .
+  ?work cdm:resource_legal_id_celex ?celex .
   FILTER(?date >= "2024-01-01"^^xsd:date)
   FILTER(?date <= "2024-12-31"^^xsd:date)
 }
@@ -51,7 +52,7 @@ Pagination uses `LIMIT` / `OFFSET` with a page size of 100.
 | ECLI (from SPARQL) | `ecli` | e.g. `ECLI:EU:C:2024:123` |
 | `WORK_DATE_DOCUMENT/VALUE` | `date` | YYYY-MM-DD |
 | `EXPRESSION_TITLE/VALUE` (DEU) | `title` | First part before `#` |
-| Title regex / `SAMEAS` fallback | `file_number` | e.g. `C-42/24` |
+| CELEX (from SPARQL) | `file_number` | `62025CC0309` -> `C-309/25`, see below |
 | `RESOURCE_LEGAL_ID_CELEX/VALUE` | `type` | Via CELEX type mapping |
 | HTML `<body>` content | `content` | Links processed |
 | ECLI court code | `court_name` | C=Europäischer Gerichtshof, T=Gericht der EU, F=EuGöD |
@@ -102,9 +103,21 @@ fallback in case EUR-Lex deploys WAF blocking again.
 
 ## Known Quirks
 
-- **File number extraction**: File numbers (e.g. `C-42/24`) are extracted from the title
-  via regex. When the title contains no match, the provider falls back to the
-  `SAMEAS/URI` element with `TYPE=case`.
+- **File number from CELEX**: the case number comes from the CELEX id:
+  `6` + year the case was lodged + type + 4-digit number, e.g. `62025CC0309`
+  -> `C-309/25`, `61999TJ0123` -> `T-123/99`. Court of Justice cases before
+  1989 and opinion procedures (type `CV`, Gutachten) have no prefix
+  (`61985CJ0309` -> `309/85`, `62015CV0001` -> `1/15`). A CELEX without a case
+  number is skipped and counted as a failure.
+  - The ECLI's last part is *not* the case number. It is a running number of
+    the court's decisions in the year of the decision: `ECLI:EU:C:2026:1032`
+    is the opinion in C-309/25. Up to v0.1.16 the provider built the file
+    number from it ("C-1032/26"); OLDP's existing cases were corrected
+    afterwards.
+  - For joined cases the CELEX names only the lead case
+    (`C-412/17` for "C-412/17, C-474/17"), and the appeal suffix (`C-660/17 P`)
+    is not in the CELEX. The German title has both, but for new decisions
+    EUR-Lex fills it in only later, so it cannot be used at ingest time.
 - **Unicode dash**: EUR-Lex uses Unicode non-breaking hyphen (U+2011) in file numbers.
   The provider replaces these with ASCII dashes.
 - **Title splitting**: Titles contain `#`-separated parts. Only the first part is used.

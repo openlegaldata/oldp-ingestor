@@ -4361,6 +4361,51 @@ def test_eu_get_case_type_from_celex():
     assert _get_case_type_from_celex("invalid") == ""
 
 
+def test_eu_extract_file_number_from_celex():
+    from oldp_ingestor.providers.de.eu import _extract_file_number_from_celex
+
+    # ECLI:EU:C:2026:1032 is the AG opinion in C-309/25
+    assert _extract_file_number_from_celex("62025CC0309") == "C-309/25"
+    assert _extract_file_number_from_celex("62024CJ0008") == "C-8/24"
+    assert _extract_file_number_from_celex("62024CJ0008_RES") == "C-8/24"
+    assert _extract_file_number_from_celex("61999TJ0123") == "T-123/99"
+    assert _extract_file_number_from_celex("62020TO0005") == "T-5/20"
+    assert _extract_file_number_from_celex("62012FJ0042") == "F-42/12"
+    # Court of Justice before 1989 and opinion procedures: no prefix
+    assert _extract_file_number_from_celex("61985CJ0309") == "309/85"
+    assert _extract_file_number_from_celex("62015CV0001(01)") == "1/15"
+    # Not case law
+    assert _extract_file_number_from_celex("32016L0001") == ""
+    assert _extract_file_number_from_celex("62016ZZ0001") == ""
+    assert _extract_file_number_from_celex("") == ""
+
+
+def test_eu_get_cases_skips_celex_without_case_number(monkeypatch):
+    from oldp_ingestor.providers.de.eu import EuCaseProvider
+
+    monkeypatch.setattr(
+        EuCaseProvider,
+        "_search_eclis",
+        lambda self: [
+            {"ecli": "ECLI:EU:C:2024:1", "date": "2024-01-01", "celex": "62024ZZ0001"}
+        ],
+    )
+    monkeypatch.setattr(
+        EuCaseProvider,
+        "_fetch_case_content",
+        lambda self, celex: (("<p>" + "x" * 100 + "</p>", "https://example"), False),
+    )
+    failures = []
+    provider = EuCaseProvider(request_delay=0)
+    monkeypatch.setattr(
+        provider.failure_tracker,
+        "record_failure",
+        lambda doc_id, error: failures.append(doc_id),
+    )
+    assert provider.get_cases() == []
+    assert failures == ["62024ZZ0001"]
+
+
 def test_eu_get_court_name_from_ecli():
     from oldp_ingestor.providers.de.eu import _get_court_name_from_ecli
 
@@ -4620,9 +4665,9 @@ def test_eu_get_cases_with_mock(monkeypatch):
             "results": {
                 "bindings": [
                     {
-                        "ecli": {"value": "ECLI:EU:C:2024:100"},
+                        "ecli": {"value": "ECLI:EU:C:2024:432"},
                         "date": {"value": "2024-05-20"},
-                        "celex": {"value": "62024CJ0100"},
+                        "celex": {"value": "62023CJ0100"},
                     }
                 ]
             }
@@ -4665,9 +4710,10 @@ def test_eu_get_cases_with_mock(monkeypatch):
     assert len(cases) == 1
     case = cases[0]
     assert case["court_name"] == "Europäischer Gerichtshof"
-    assert case["file_number"] == "C-100/24"
+    # Case number from the CELEX, not the ECLI's running number (C-432/24).
+    assert case["file_number"] == "C-100/23"
     assert case["date"] == "2024-05-20"
-    assert case["ecli"] == "ECLI:EU:C:2024:100"
+    assert case["ecli"] == "ECLI:EU:C:2024:432"
     assert case["type"] == "Urteil"
     assert "Full decision text" in case["content"]
 

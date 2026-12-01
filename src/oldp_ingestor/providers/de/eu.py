@@ -389,7 +389,8 @@ OFFSET {offset}"""
     def get_cases(self) -> list[dict]:
         """Fetch cases from EUR-Lex: SPARQL search -> EUR-Lex HTML content.
 
-        Metadata (date, file_number, type) is extracted from SPARQL + CELEX.
+        Metadata (date, file_number, type) is extracted from SPARQL + CELEX
+        (file number: ``_extract_file_number_from_celex``).
         Content HTML is fetched from EUR-Lex (fallback: CELLAR) via CELEX.
         """
         cases: list[dict] = []
@@ -427,8 +428,11 @@ OFFSET {offset}"""
                 )
                 continue
 
-            # Extract file number from ECLI or title
-            file_number = _extract_file_number_from_ecli(ecli)
+            file_number = _extract_file_number_from_celex(celex)
+            if not file_number:
+                logger.warning("Skipping %s: no case number in CELEX %s", ecli, celex)
+                self.failure_tracker.record_failure(celex, "no case number in CELEX")
+                continue
             case_type = _get_case_type_from_celex(celex)
             court_name = _get_court_name_from_ecli(ecli)
 
@@ -535,20 +539,35 @@ def _extract_file_number(tree, title: str) -> str:
     return file_number.replace(_UNICODE_DASH, "-")
 
 
-def _extract_file_number_from_ecli(ecli: str) -> str:
-    """Extract file number from ECLI string.
+def _extract_file_number_from_celex(celex: str) -> str:
+    """Derive the case number (file number) from a sector-6 CELEX id.
 
-    ECLI format: ECLI:EU:C:2026:180
-    The numeric part at the end is the case number within the court's year.
-    For a useful file_number, we use the format 'C-180/26' derived from the ECLI.
+    CELEX: ``6`` + year the case was lodged + type (``CJ``, ``CC``, ``TJ``,
+    ...) + 4-digit case number + optional suffix (``_RES``, ``(01)``):
+
+    - ``62025CC0309`` -> ``C-309/25``, ``62015TJ0123`` -> ``T-123/15``
+    - Court of Justice before 1989, when there was no General Court and no
+      prefix: ``61985CJ0309`` -> ``309/85``
+    - Opinion procedures (``CV``, Gutachten) have no prefix either:
+      ``62015CV0001`` -> ``1/15``
+
+    The ECLI's last part is a running number of the court's decisions in the
+    year of the decision, not the case number (``ECLI:EU:C:2026:1032`` is
+    case C-309/25), so it must not be used. For joined cases the CELEX names
+    only the lead case, and the appeal suffix (``C-660/17 P``) is not in it.
+
+    Returns an empty string if the CELEX is not a case-law id.
     """
-    parts = ecli.split(":")
-    if len(parts) >= 5:
-        court = parts[2]  # C, T, F
-        year = parts[3]  # 2026
-        number = parts[4]  # 180
-        return f"{court}-{number}/{year[2:]}"
-    return ecli
+    match = re.match(r"^6([0-9]{4})([A-Z]{1,2})([0-9]{4})", celex or "")
+    if not match:
+        return ""
+    year, type_code, number = match.group(1), match.group(2), int(match.group(3))
+    court = type_code[0]
+    if court not in _ECLI_COURT_NAMES:
+        return ""
+    if type_code == "CV" or (court == "C" and int(year) < 1989):
+        return f"{number}/{year[2:]}"
+    return f"{court}-{number}/{year[2:]}"
 
 
 def _get_court_name_from_ecli(ecli: str) -> str:
