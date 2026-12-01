@@ -2,62 +2,60 @@
 
 ## Portal
 
-- **URL**: https://www.justiz.sachsen.de/ovgentschweb
-- **Name**: Entscheidungsdatenbank des Sächsischen Oberverwaltungsgerichts
-- **Technology**: PHP-based search, server-rendered HTML, PDF content
+- **URL**: https://www.justiz.sachsen.de/ovgentschweb/
+- **Name**: Entscheidungen des Sächsischen Oberverwaltungsgerichts
+- **Technology**: sachsen.de page with a jQuery search form. The search answers with an HTML fragment, and the text is in PDFs.
 - **Authentication**: None required
+
+The portal was relaunched in November 2026. The old `searchlist.phtml` / `document.phtml` pages return 404, and the search behind them had answered HTTP 500 since 2026-10-23.
 
 ## Architecture
 
 `ScraperBaseClient` -> `SnOvgCaseProvider`
 
-The provider POSTs a search form, parses document IDs from JavaScript popup
-calls, fetches detail pages, and extracts case content from linked PDFs via
-pymupdf.
+The provider sends one search POST, parses the result list, and downloads each decision's PDF. The text is extracted with pymupdf.
 
 ## Search
 
-POST to `/searchlist.phtml` with form data:
+```
+POST /answers.php
+```
+
+The form data is what the page's `js/ovgentsa.js` sends:
 
 | Parameter | Value |
 |---|---|
-| `aktenzeichen` | `*` (all results) |
-| `zeitraum` | Date range (optional) |
+| `funkt` | `search` |
+| `datumvon` / `datumbis` | ISO dates (`2026-09-01`), honoured server-side at day level |
+| `verfart`, `feldnorm`, `feldgrund`, `akz`, `stichwort`, `ecli`, `entschart` | empty |
 
-Date format uses German notation: `DD.MM.YYYY` for single dates, or
-`DD.MM.YYYY-DD.MM.YYYY` for ranges (e.g. `1.1.2025-31.12.2025`).
+All matches come back on one page, in `table#tEntschList`, newest first. With no match, the answer says "Es wurden keine Einträge gefunden!". Any other answer without the table counts as a source error, so a changed page is not mistaken for an empty week.
 
-All matching results are returned on a single page (no server-side pagination).
+Each result cell:
 
-## Document IDs
-
-Document IDs are extracted from JavaScript `popupDocument('ID')` calls via regex
-in the search result page.
-
-## Detail Page
-
-```
-GET /document.phtml?id={doc_id}
+```html
+<h4>4 B 203/26, Beschluss vom 22.09.2026 (Sparkassenrecht)</h4>
+<p><b>Amtlicher Leitsatz</b> <small id="ls_5">(anzeigen)</small></p>
+<p id="lst_5" class="ls_v">Begehrt ein Unternehmen …</p>
+<p><a href="./documents/26B203.B01.pdf">vollständiger Text</a></p>
 ```
 
-### Field Mappings
+## Field Mappings
 
 | Source | OLDP Field | Notes |
 |---|---|---|
-| Header div (`td.schattiert.gross`) | `court_name` | First line of header |
-| Header div | `file_number` | Third line (after case type) |
-| Header right-aligned TD | `date` | DD.MM.YYYY -> YYYY-MM-DD |
-| Header div, second line | `type` | Case type (Urteil, Beschluss, etc.) |
-| Table cell "Leitsatz:" | `abstract` | Optional |
-| PDF link | `content` | Extracted via pymupdf, wrapped as `<p>` per page |
+| (constant) | `court_name` | `Sächsisches Oberverwaltungsgericht` |
+| `<h4>` before `, <Typ> vom` | `file_number` | Joined cases keep the list ("4 A 1/25, 4 A 2/25") |
+| `<h4>` `<Typ>` | `type` | Beschluss, Urteil |
+| `<h4>` `vom DD.MM.YYYY` | `date` | -> YYYY-MM-DD |
+| `<p id="lst_N">` | `abstract` | Official Leitsatz, optional |
+| PDF (`./documents/<id>.pdf`) | `content`, `source_url` | Text via pymupdf, wrapped as `<p>` per page |
 
-PDF links are found via XPath: `//a[contains(@href, "documents/")]` ending
-with `.pdf`.
+The subject area in brackets (e.g. "Waffenrecht") is parsed but not sent. A row without a PDF is skipped. The PDF file stem (`26B203.B01`) is the id for the failure tracker. An empty or unreadable PDF counts as a permanent failure, and a network error is retried on the next run.
 
-## Date Conversion
+## Lookback
 
-ISO dates are converted to German format for the search form by stripping
-leading zeros: `2025-01-01` -> `1.1.2025`.
+`LOOKBACK_DAYS = 120`. The portal publishes two to three months after the decision date. On 2026-12-01 the newest listed decision was dated 2026-10-01, and August and September were still below the usual 25–35 a month. Each run downloads the PDFs in the window again (~100), and existing cases return 409.
 
 ## Usage
 
@@ -66,46 +64,8 @@ leading zeros: `2025-01-01` -> `1.1.2025`.
 oldp-ingestor -v cases --provider sn-ovg --limit 10
 
 # Filter by date
-oldp-ingestor -v cases --provider sn-ovg --date-from 2025-01-01
+oldp-ingestor -v cases --provider sn-ovg --date-from 2026-09-01 --date-to 2026-11-30
 
-# Via deployment script
-bash dev-deployment/ingest.sh cases sn-ovg
+# Local check without writing to OLDP
+oldp-ingestor --sink json-file --output-dir /tmp/sn-ovg cases --provider sn-ovg --date-from 2026-09-15 --limit 3
 ```
-
-## Date Filtering
-
-Date filtering is server-side via the `datum` POST parameter, but only at
-year-level granularity. The portal accepts:
-
-- Single year: `2025` (filters to that year)
-- Year range: `2024-2025` (filters to years in range)
-
-Day-level date ranges (DD.MM.YYYY) return 0 results and are not supported by
-the portal. Therefore, day-level precision is applied client-side via
-`_is_within_date_range` after fetching.
-
-When `date_from` / `date_to` exclude documents, `get_cases` logs an
-`Excluded N/M document(s) by date range` summary at the end of the run.
-Without this, "Found 0 case(s)" was indistinguishable from a parser bug
-(prod 2026-05-28..06-04 saw 90+ doc fetches every day with all results
-silently dropped).
-
-### Search failures
-
-A failed search (e.g. the `searchlist.phtml` HTTP 500 seen daily since
-2026-10-23 — an upstream outage that also reproduces from other networks) is
-recorded via `record_source_error()`, so the run is reported as `partial`
-and triggers the anomaly alert instead of a silent `ok` with 0 cases.
-
-## Known Quirks
-
-- **Single-page results**: The search returns all matching results on a single
-  page. There is no server-side pagination.
-- **Client-side date filtering**: Date filtering is applied post-fetch when
-  the search form's date range parameter doesn't match the exact `--date-from`
-  / `--date-to` format.
-- **PDF-only content**: All case content is in PDF files. The provider uses
-  pymupdf to extract text, wrapping each page in `<p>` tags.
-- **Content threshold**: Cases with content shorter than 10 characters are skipped.
-- **German date format**: The search form expects German-style dates without
-  leading zeros (1.1.2025 not 01.01.2025).
