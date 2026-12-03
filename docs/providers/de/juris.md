@@ -201,3 +201,17 @@ fields not rendered) also occur on prod and are what the retries are for.
 - **30-second timeout**: Page loads time out after 30 seconds if the
   expected selector is not found (60s for Hamburg, whose portal renders
   noticeably slower under load).
+
+## Coverage count
+
+`count_cases(date_from, date_to)` (used by `oldp-ingestor coverage`) runs
+the same Playwright extended search as ingestion. It fills the date fields,
+submits, and selects the `Rechtsprechung` category (`LaReDa` on Hessen).
+Then it reads the portal's hit counter `#searchhits` ("1.165 Treffer")
+without paging through the results. An empty window ("keine Treffer")
+counts as 0. Transient failures are retried `SEARCH_ATTEMPTS` times on a
+fresh page and then raised. A missing counter raises `RuntimeError`.
+
+Caveat: the counter covers every document in the decision category,
+including decisions whose court OLDP cannot resolve. Those are dropped at
+ingestion, so a coverage just under 100% is expected.

@@ -248,3 +248,17 @@ request + 1 detail request = **~3 requests per case**.
 | All legislation | ~6 000 books | ~50 000+ | hours |
 | All case law | ~10 000 cases | ~20 000 | ~67 min |
 | Daily incremental cases | ~10–50 | ~30–150 | < 1 min |
+
+## Coverage count
+
+`RISCaseProvider.count_cases(date_from, date_to)` (used by
+`oldp-ingestor coverage`):
+
+- **No date range:** sums the exact per-court `count` from
+  `/v1/rechtsprechung/courts`, or uses the single court given with `--court`.
+- **With a range:** reads `totalItems` from
+  `/v1/rechtsprechung?size=1&pageIndex=0&dateFrom=…&dateTo=…[&court=…]`.
+  `totalItems` is capped at 10,000, so a capped range is split in half
+  recursively until every part is below the cap.
+
+One request per court and bucket.

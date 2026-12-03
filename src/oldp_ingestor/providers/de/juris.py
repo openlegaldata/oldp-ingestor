@@ -99,6 +99,10 @@ class JurisCaseProvider(LookupMixin, PlaywrightBaseClient, CaseProvider):
 
     BASE_URL: str = ""
     SEARCH_PATH: str = "/search"
+    COVERAGE_NOTE = (
+        "juris hit counter for the decision category (#searchhits); "
+        "may include decisions without an OLDP court"
+    )
     # OLDP state IDs the portal indexes. Subclasses override. Used to
     # resolve provider→courts coverage against the OLDP courts API at
     # ``lookup providers`` time. Berlin-Brandenburg portal covers two
@@ -271,43 +275,24 @@ class JurisCaseProvider(LookupMixin, PlaywrightBaseClient, CaseProvider):
 
         page = None
         try:
-            for attempt in range(1, self.SEARCH_ATTEMPTS + 1):
-                page = self._context.new_page()
-                try:
-                    self._open_search_results(page, search_url)
-                    break
-                except transient_errors as exc:
-                    page.close()
-                    page = None
-                    if attempt < self.SEARCH_ATTEMPTS:
-                        delay = self.SEARCH_RETRY_DELAY * attempt
-                        logger.warning(
-                            "Juris extended search attempt %d/%d failed for "
-                            "%s: %s: %s — retrying in %.0fs",
-                            attempt,
-                            self.SEARCH_ATTEMPTS,
-                            search_url,
-                            type(exc).__name__,
-                            exc,
-                            delay,
-                        )
-                        time.sleep(delay)
-                        continue
-                    # Transient SPA / network failure before we got any
-                    # results, on every attempt. Don't crash the run (cron
-                    # retries), but count it as a source error so the run
-                    # is reported as ``partial`` rather than a clean ``ok``
-                    # with zero cases.
-                    self.record_source_error(
-                        "Juris extended search failed for %s before any "
-                        "results were rendered (%d attempts): %s: %s — "
-                        "treating as end-of-run, yielding 0 pages",
-                        search_url,
-                        self.SEARCH_ATTEMPTS,
-                        type(exc).__name__,
-                        exc,
-                    )
-                    return
+            try:
+                page = self._open_search_page(search_url)
+            except transient_errors as exc:
+                # Transient SPA / network failure before we got any
+                # results, on every attempt. Don't crash the run (cron
+                # retries), but count it as a source error so the run
+                # is reported as ``partial`` rather than a clean ``ok``
+                # with zero cases.
+                self.record_source_error(
+                    "Juris extended search failed for %s before any "
+                    "results were rendered (%d attempts): %s: %s — "
+                    "treating as end-of-run, yielding 0 pages",
+                    search_url,
+                    self.SEARCH_ATTEMPTS,
+                    type(exc).__name__,
+                    exc,
+                )
+                return
 
             self._search_submitted = True
 
@@ -371,6 +356,73 @@ class JurisCaseProvider(LookupMixin, PlaywrightBaseClient, CaseProvider):
         finally:
             if page is not None:
                 page.close()
+
+    def _open_search_page(self, search_url: str):
+        """Open a fresh page and submit the extended (date) search.
+
+        Retries transient Playwright failures up to :attr:`SEARCH_ATTEMPTS`
+        times on a new page each, pausing ``SEARCH_RETRY_DELAY * attempt``
+        seconds in between. Returns the page with the results (or the
+        no-hits marker) rendered; the caller closes it.
+
+        Raises:
+            The last transient Playwright error once all attempts failed.
+        """
+        import time
+
+        transient_errors = _transient_playwright_errors()
+        for attempt in range(1, self.SEARCH_ATTEMPTS + 1):
+            page = self._context.new_page()
+            try:
+                self._open_search_results(page, search_url)
+                return page
+            except transient_errors as exc:
+                page.close()
+                if attempt >= self.SEARCH_ATTEMPTS:
+                    raise
+                delay = self.SEARCH_RETRY_DELAY * attempt
+                logger.warning(
+                    "Juris extended search attempt %d/%d failed for "
+                    "%s: %s: %s — retrying in %.0fs",
+                    attempt,
+                    self.SEARCH_ATTEMPTS,
+                    search_url,
+                    type(exc).__name__,
+                    exc,
+                    delay,
+                )
+                time.sleep(delay)
+
+    def count_cases(self, date_from: str | None, date_to: str | None) -> int:
+        """Read the portal's hit counter for the decision category.
+
+        Submits the same extended date search as :meth:`iter_cases`
+        (restricted to :attr:`DECISION_CATEGORY`) and returns the number
+        in ``#searchhits`` ("165 Treffer") without paging through results.
+        Transient failures are retried like the listing search and then
+        propagate.
+
+        Raises:
+            RuntimeError: The results rendered but the hit counter could not
+                be read (portal layout changed).
+        """
+        saved = (self.date_from, self.date_to)
+        self.date_from, self.date_to = date_from, date_to
+        self._ensure_browser()
+        search_url = f"{self.BASE_URL}{self.SEARCH_PATH}"
+        try:
+            page = self._open_search_page(search_url)
+        finally:
+            self.date_from, self.date_to = saved
+        try:
+            if self._has_no_hits(page):
+                return 0
+            hits = self._hit_count(page)
+            if hits is None:
+                raise RuntimeError(f"No hit counter (#searchhits) on {search_url}")
+            return hits
+        finally:
+            page.close()
 
     @staticmethod
     def _hit_count(page) -> int | None:

@@ -89,6 +89,11 @@ def _load(module_path: str, class_name: str) -> type:
     return getattr(importlib.import_module(module_path), class_name)
 
 
+def load_case_provider_class(name: str) -> type:
+    """Import and return the case provider class registered as *name*."""
+    return _load(*CASE_PROVIDERS[name])
+
+
 def _kind(cls: type) -> str:
     from oldp_ingestor.providers.playwright_client import PlaywrightBaseClient
 
@@ -114,6 +119,9 @@ def capabilities(command: str | None = None) -> dict[str, dict[str, Any]]:
                     "gii": {"kind": "http", "date_from": false, ...}, ...}
         }
 
+    ``count`` (cases only) tells whether the provider implements
+    ``count_cases`` for ``oldp-ingestor coverage``.
+
     ``lookback_days`` is the provider's ``LOOKBACK_DAYS`` (``null`` = use
     the cron wrapper's default window).
 
@@ -135,6 +143,8 @@ def capabilities(command: str | None = None) -> dict[str, dict[str, Any]]:
                     "date_from": _supports_date_from(cls),
                     "lookback_days": getattr(cls, "LOOKBACK_DAYS", None),
                 }
+                if group == "cases":
+                    out[group][name]["count"] = cls.supports_count()
             except Exception as exc:  # noqa: BLE001 — surfaced in payload
                 out[group][name] = {"error": f"{type(exc).__name__}: {exc}"}
     return out

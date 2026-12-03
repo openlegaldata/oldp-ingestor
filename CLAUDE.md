@@ -22,6 +22,8 @@ src/oldp_ingestor/
 ├── cli.py                    # argparse CLI: info, laws, cases, status subcommands
 ├── results.py                # result file writing and status dashboard
 ├── court_analysis.py         # court gap analysis from logs
+├── coverage.py               # source vs. OLDP counts (OldpCaseCounter, measure)
+├── cli_coverage.py           # `coverage` subcommand
 ├── providers/
 │   ├── base.py               # Provider → LawProvider, CaseProvider (abstract bases)
 │   ├── http_client.py        # HttpBaseClient — session, retry, pacing
@@ -188,7 +190,7 @@ collection. Each item has `id` (court code) and `label` (full name), not
 ## Politeness and retry
 
 - **User-Agent**: assembled per-deployment as `<name> (<contact>; via oldp-ingestor/<ver>[+<sha>])`.
-  Network subcommands (`info`, `laws`, `cases`, `replay`) require
+  Network subcommands (`info`, `laws`, `cases`, `replay`, `lookup`, `coverage`) require
   `--user-agent-name` / `--user-agent-contact` (env `OLDP_USER_AGENT_NAME` /
   `OLDP_USER_AGENT_CONTACT`); contact must be a URL or email. Applied to both
   provider requests and the OLDP API client. `status`/`analyze-courts` exempt.
@@ -272,6 +274,15 @@ make status                        # status dashboard
 make ingest CMD=cases PROV=rii     # run single provider
 make ingest-all                    # run all providers
 ```
+
+## Coverage (source totals vs. OLDP)
+
+`oldp-ingestor coverage --provider <name|all> [--court BGH,BAG] [--group-by year|month|none]`
+compares `CaseProvider.count_cases(date_from, date_to)` (an upstream hit
+counter or API total, never document fetches) with the public OLDP cases API
+for the provider's `coverage_court_filter()` (`COVERAGE_COURT_FILTER`, else
+`LOOKUP_CAPABILITY.court_filter`). New providers should implement
+`count_cases` and declare the filter. See `docs/coverage.md`.
 
 ## Common pitfalls
 

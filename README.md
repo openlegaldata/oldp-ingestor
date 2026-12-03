@@ -163,6 +163,21 @@ oldp-ingestor lookup ingest --provider ris --doc-id KORE615402026
 See [docs/lookup.md](docs/lookup.md) for the full agent loop, JSON
 schema, and per-provider capability matrix.
 
+### Coverage: source totals vs. OLDP
+
+`coverage` asks each source how many decisions it holds per date bucket
+(hit counter or API total, no documents are fetched) and compares that
+with the number of OLDP cases for the same courts:
+
+```bash
+oldp-ingestor coverage --provider ris --date-from 2018-01-01
+oldp-ingestor coverage --provider ris --court BGH,BAG --group-by month
+oldp-ingestor coverage --provider all --json > coverage.json
+```
+
+See [docs/coverage.md](docs/coverage.md) for how each source is counted
+and how to read the numbers.
+
 ### Output sinks
 
 By default, data is written to the OLDP REST API. Use `--sink json-file` to
@@ -218,6 +233,7 @@ See [docs/politeness.md](docs/politeness.md) for details.
 - [docs/sinks.md](docs/sinks.md) — sink concept, CLI examples, custom sinks
 - [docs/politeness.md](docs/politeness.md) — rate limiting, retry logic, cron operation
 - [docs/lookup.md](docs/lookup.md) — citation-based lookup tools for AI agents
+- [docs/coverage.md](docs/coverage.md) — source vs. OLDP decision counts (coverage gaps)
 
 ### Provider docs
 

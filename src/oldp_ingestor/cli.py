@@ -1100,6 +1100,10 @@ def main():
         help="Limit output to one command group (default: both)",
     )
 
+    from oldp_ingestor import cli_coverage
+
+    cli_coverage.add_parser(subparsers)
+
     analyze_parser = subparsers.add_parser(
         "analyze-courts",
         help="Analyse missing courts from ingestor logs",
@@ -1217,7 +1221,7 @@ def main():
 
     # Subcommands that perform network I/O must identify themselves.
     # status/analyze-courts read local result files only — UA not needed.
-    _NETWORK_COMMANDS = {"info", "laws", "cases", "replay", "lookup"}
+    _NETWORK_COMMANDS = {"info", "laws", "cases", "replay", "lookup", "coverage"}
     if args.command in _NETWORK_COMMANDS:
         try:
             http_client.configure_user_agent(
@@ -1234,6 +1238,7 @@ def main():
         "status": cmd_status,
         "providers": cmd_providers,
         "analyze-courts": cmd_analyze_courts,
+        "coverage": cli_coverage.cmd_coverage,
     }
 
     if args.command == "lookup":
