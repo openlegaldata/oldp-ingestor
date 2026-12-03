@@ -82,6 +82,28 @@ as RIS cases, with the same publication lag of weeks to months after the
 decision date. With the 7-day default a run found 0–2 decisions (November
 2026, while ~70 dated November were listed). See [ris.md](ris.md).
 
+## Coverage Count
+
+`count_cases(date_from, date_to)` (used by `oldp-ingestor coverage`) issues the
+same Suchportlet2 date search as the ingestion (`dateFrom`/`dateTo`, one GET)
+and reads the hit counter `Treffer 0 bis 24 von 5.742` (German thousands
+separator). The "0 Treffer / keine ... Dokumente" page yields 0; any other
+page without a counter raises.
+
+Caveats:
+
+- The portal never reports more than **15.000** hits. Ranges at that cap are
+  bisected by date (open ends: `1950-01-01` / today) and the parts summed, so
+  a full-history count takes ~10 requests.
+- The search spans all federal courts, so there is no per-court count:
+  `count_cases` raises with `--court` (use `ris` for per-court numbers). OLDP side: `court_types` BGH, BFH, BVerwG, BAG,
+  BSG, BPatG, BVerfG.
+- Counts every listed document, including ones the ingestor later skips
+  (non-public or empty content).
+
+Live check (2026-12-03): 2024 → RII 5,742 vs. OLDP 5,314; March 2024 → 490 vs.
+461; all dates → 85,323 vs. 56,406.
+
 ## Known Quirks
 
 - **Access filtering**: Non-public documents (`accessRights != "public"`) are

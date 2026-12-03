@@ -17,6 +17,7 @@ instead of re-downloading the ZIP, allowing interrupted runs to resume
 without repeating expensive network requests.
 """
 
+import datetime
 import logging
 import os
 import re
@@ -25,6 +26,7 @@ import requests
 from lxml import etree
 
 from oldp_ingestor.providers.base import CaseProvider
+from oldp_ingestor.providers.de.ris_cases import _RIS_COURT_TYPES
 from oldp_ingestor.providers.playwright_client import PlaywrightBaseClient
 from oldp_ingestor.providers.scraper_common import ScraperBaseClient
 
@@ -33,6 +35,16 @@ logger = logging.getLogger(__name__)
 RII_BASE_URL = "https://www.rechtsprechung-im-internet.de/jportal"
 
 COURTS = ["bverfg", "bgh", "bverwg", "bfh", "bag", "bsg", "bpatg"]
+
+# The jPortal search never reports more than this many hits ("von 15.000"),
+# even when more documents match. Larger ranges are bisected by date.
+RII_HIT_CAP = 15000
+
+# Lower bound used when bisecting an open-ended (``date_from=None``) range.
+RII_MIN_DATE = "1950-01-01"
+
+_HIT_TOTAL_RE = re.compile(r"<strong>\s*von\s*</strong>\s*([\d.]+)")
+_ZERO_HITS_RE = re.compile(r"(?:>|\s)0 Treffer|keine mit Ihrer Suchanfrage")
 
 # Court name normalization: RII XML uses "type location" format for some courts.
 # Federal courts with a location suffix need mapping to DB names.
@@ -83,6 +95,12 @@ class RiiCaseProvider(ScraperBaseClient, PlaywrightBaseClient, CaseProvider):
         "name": "Rechtsprechung im Internet (RII)",
         "homepage": "https://www.rechtsprechung-im-internet.de",
     }
+
+    COVERAGE_COURT_FILTER = {"court_types": list(_RIS_COURT_TYPES)}
+    COVERAGE_NOTE = (
+        "RII search hit counter (all federal courts; no per-court count); "
+        "ranges above the 15,000-hit display cap are bisected by date"
+    )
 
     SEARCH_URL = (
         "https://www.rechtsprechung-im-internet.de/jportal/portal/t/xs6"
@@ -511,6 +529,12 @@ class RiiCaseProvider(ScraperBaseClient, PlaywrightBaseClient, CaseProvider):
         return cases
 
     def _build_search_url(self, offset: int = 0) -> str:
+        """Build Suchportlet2 GET URL for the provider's own date range."""
+        return self._search_url(offset, self.date_from, self.date_to)
+
+    def _search_url(
+        self, offset: int, date_from: str | None, date_to: str | None
+    ) -> str:
         """Build Suchportlet2 GET URL with server-side date filtering.
 
         Uses ``dateFrom``/``dateTo`` GET params (DD.MM.YYYY) which are
@@ -527,11 +551,63 @@ class RiiCaseProvider(ScraperBaseClient, PlaywrightBaseClient, CaseProvider):
             f"&standardsuche=suchen"
             f"&currentNavigationPosition={offset}"
         )
-        if self.date_from:
-            params += f"&dateFrom={self._iso_to_german_date(self.date_from)}"
-        if self.date_to:
-            params += f"&dateTo={self._iso_to_german_date(self.date_to)}"
+        if date_from:
+            params += f"&dateFrom={self._iso_to_german_date(date_from)}"
+        if date_to:
+            params += f"&dateTo={self._iso_to_german_date(date_to)}"
         return f"{self.SEARCH_URL}?{params}"
+
+    @staticmethod
+    def _parse_hit_count(html: str) -> int:
+        """Parse the total from ``Treffer 0 bis 24 von 5.742``.
+
+        Returns 0 for the "0 Treffer" / "keine ... Dokumente" page and
+        raises ``ValueError`` when the page has neither (layout change or
+        error page), so a broken page is not mistaken for an empty range.
+        """
+        match = _HIT_TOTAL_RE.search(html)
+        if match:
+            return int(match.group(1).replace(".", ""))
+        if _ZERO_HITS_RE.search(html):
+            return 0
+        raise ValueError("RII search page has no hit counter")
+
+    def _count_range(self, date_from: str | None, date_to: str | None) -> int:
+        """Hit count for a range; bisects ranges that hit ``RII_HIT_CAP``."""
+        count = self._parse_hit_count(
+            self._get(self._search_url(0, date_from, date_to)).text
+        )
+        if count < RII_HIT_CAP:
+            return count
+        start = datetime.date.fromisoformat(date_from or RII_MIN_DATE)
+        end = datetime.date.fromisoformat(date_to) if date_to else datetime.date.today()
+        if start >= end:
+            logger.warning(
+                "RII hit cap reached for single day %s; count is a lower bound",
+                start,
+            )
+            return count
+        mid = start + (end - start) // 2
+        return self._count_range(start.isoformat(), mid.isoformat()) + (
+            self._count_range(
+                (mid + datetime.timedelta(days=1)).isoformat(), end.isoformat()
+            )
+        )
+
+    def count_cases(self, date_from: str | None, date_to: str | None) -> int:
+        """Number of decisions RII lists for a date range (hit counter).
+
+        One search request per range; ranges whose count reaches the
+        portal's 15,000-hit display cap are split in half by date until
+        every part is below the cap.
+
+        Raises:
+            ValueError: A ``court`` filter is set; the date search spans
+                all federal courts, so a per-court count is not available.
+        """
+        if self.court:
+            raise ValueError("rii cannot count per court; use ris for --court")
+        return self._count_range(date_from, date_to)
 
     def _get_cases_with_dates(self) -> list[dict]:
         """Fetch cases using HTTP GET with server-side date filtering.
