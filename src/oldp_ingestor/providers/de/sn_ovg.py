@@ -58,6 +58,11 @@ class SnOvgCaseProvider(ScraperBaseClient, CaseProvider):
     # PDFs in the window (~100) and existing cases come back as 409.
     LOOKBACK_DAYS = 120
 
+    # Skip PDFs of decisions OLDP already has (needs --state-dir). Without
+    # it each run downloads the ~100 PDFs of the window again, and the
+    # portal answers bursts with 403 (2026-12-03 backfill: 183 of 584).
+    TRACK_DELIVERED = True
+
     def __init__(
         self,
         date_from: str | None = None,
@@ -183,6 +188,7 @@ class SnOvgCaseProvider(ScraperBaseClient, CaseProvider):
             return cases
 
         logger.info("Found %d document(s)", len(entries))
+        known = 0
 
         for entry in entries:
             if not entry["pdf_url"]:
@@ -191,6 +197,9 @@ class SnOvgCaseProvider(ScraperBaseClient, CaseProvider):
             # The server filters by day; this only guards against a portal
             # that ignores the range.
             if not self._is_within_date_range(entry["date"]):
+                continue
+            if entry["pdf_url"] in self.delivered:
+                known += 1
                 continue
             if self.failure_tracker.should_skip(entry["doc_id"]):
                 continue
@@ -207,4 +216,6 @@ class SnOvgCaseProvider(ScraperBaseClient, CaseProvider):
             if self.limit and len(cases) >= self.limit:
                 break
 
+        if known:
+            logger.info("Skipped %d document(s) already in OLDP", known)
         return cases

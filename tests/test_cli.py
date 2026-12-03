@@ -819,6 +819,75 @@ def test_cmd_cases_other_error(monkeypatch):
     cmd_cases(FakeArgs())  # should not raise, just logs
 
 
+def _delivered_run(monkeypatch, tmp_path, track: bool):
+    """Three cases: the API creates the first, has the second (409) and
+    fails on the third (500). Returns the delivered state file path."""
+    import requests
+
+    from oldp_ingestor.cli import cmd_cases
+    from oldp_ingestor.providers.dummy.dummy_cases import DummyCaseProvider
+
+    fixtures = [CASE_FIXTURES[0]] + [
+        {
+            "model": "cases.case",
+            "pk": i,
+            "fields": {
+                "court": 1,
+                "file_number": f"I ZR {i}/21",
+                "date": "2024-01-15",
+                "content": _DUMMY_CONTENT,
+                "source_url": f"https://example.org/{i}.pdf",
+            },
+        }
+        for i in (1, 2, 3)
+    ]
+    fixture_path = _make_fixture_file(fixtures)
+
+    class Resp:
+        def __init__(self, code):
+            self.status_code = code
+            self.text = "x"
+
+        def json(self):
+            return {}
+
+    class FakeClient:
+        def post(self, path, data):
+            if data["file_number"] == "I ZR 2/21":
+                raise requests.HTTPError(response=Resp(409))
+            if data["file_number"] == "I ZR 3/21":
+                raise requests.HTTPError(response=Resp(500))
+            return {}
+
+    monkeypatch.setattr(
+        "oldp_ingestor.cli.OLDPClient.from_settings", lambda **kw: FakeClient()
+    )
+    monkeypatch.setattr(DummyCaseProvider, "TRACK_DELIVERED", track)
+
+    class FakeArgs:
+        provider = "dummy"
+        path = fixture_path
+        limit = None
+        verbose = False
+        state_dir = str(tmp_path)
+
+    cmd_cases(FakeArgs())
+    return tmp_path / "delivered_dummy.json"
+
+
+def test_cmd_cases_records_delivered_urls(monkeypatch, tmp_path):
+    path = _delivered_run(monkeypatch, tmp_path, track=True)
+    # 201 and 409 are recorded; the failed post is retried next run.
+    assert sorted(json.loads(path.read_text())) == [
+        "https://example.org/1.pdf",
+        "https://example.org/2.pdf",
+    ]
+
+
+def test_cmd_cases_delivered_needs_opt_in(monkeypatch, tmp_path):
+    assert not _delivered_run(monkeypatch, tmp_path, track=False).exists()
+
+
 def test_cmd_cases_limit(monkeypatch):
     from oldp_ingestor.cli import cmd_cases
 

@@ -1,5 +1,6 @@
 import logging
 
+from oldp_ingestor.providers.delivered import DeliveredSet, NullDeliveredSet
 from oldp_ingestor.providers.failure_tracker import (
     FailureTracker,
     NullFailureTracker,
@@ -82,6 +83,17 @@ class CaseProvider(Provider):
     #: providers`` as ``lookback_days``; re-fetching is cheap because
     #: existing cases come back as 409 and are counted as ``skipped``.
     LOOKBACK_DAYS: int | None = None
+
+    #: Opt in to skipping documents OLDP already holds. With ``True`` and
+    #: ``--state-dir`` set, the CLI attaches a real ``DeliveredSet`` as
+    #: ``self.delivered`` and records the ``source_url`` of every case the
+    #: API created (201) or already had (409). The provider checks
+    #: ``url in self.delivered`` before downloading a document. Meant for
+    #: sources that need one extra download per decision (e.g. a PDF), where
+    #: re-fetching the whole lookback window each run is expensive. See
+    #: ``providers/delivered.py``.
+    TRACK_DELIVERED: bool = False
+    delivered: DeliveredSet | NullDeliveredSet = NullDeliveredSet()
 
     def _is_within_date_range(self, date_str: str) -> bool:
         """Check if *date_str* (YYYY-MM-DD) falls within the configured range.
