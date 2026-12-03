@@ -16,6 +16,7 @@ from oldp_ingestor.court_analysis import (
 )
 from oldp_ingestor.providers import registry
 from oldp_ingestor.providers.base import CaseProvider, LawProvider
+from oldp_ingestor.providers.delivered import DeliveredSet, NullDeliveredSet
 from oldp_ingestor.providers.failure_tracker import (
     FailureTracker,
     NullFailureTracker,
@@ -95,6 +96,30 @@ def _attach_failure_tracker(args, provider, provider_name: str) -> None:
             exc,
         )
         provider.failure_tracker = NullFailureTracker()
+
+
+def _attach_delivered(args, provider, provider_name: str) -> None:
+    """Attach a real :class:`DeliveredSet` if the provider opts in
+    (``TRACK_DELIVERED``) and --state-dir is set. Setup errors are logged
+    and the provider keeps the no-op set."""
+    state_dir = getattr(args, "state_dir", "") or ""
+    if not state_dir or not getattr(provider, "TRACK_DELIVERED", False):
+        provider.delivered = NullDeliveredSet()
+        return
+    try:
+        provider.delivered = DeliveredSet(state_dir=state_dir, provider=provider_name)
+        logger.info(
+            "DeliveredSet[%s]: %d document(s) already in OLDP",
+            provider_name,
+            len(provider.delivered),
+        )
+    except Exception as exc:
+        logger.warning(
+            "Could not initialise DeliveredSet for %s: %s — running without it",
+            provider_name,
+            exc,
+        )
+        provider.delivered = NullDeliveredSet()
 
 
 def _save_failed_cases(results_dir, provider, failed_cases):
@@ -370,6 +395,7 @@ def cmd_cases(args):
         sink = _make_sink(args)
         provider = _make_case_provider(args)
         _attach_failure_tracker(args, provider, args.provider)
+        _attach_delivered(args, provider, args.provider)
         batch_size = max(1, getattr(args, "batch_size", 100) or 100)
 
         logger.info(
@@ -434,10 +460,12 @@ def cmd_cases(args):
                 sink.write_case(case)
                 cases_created += 1
                 logger.debug("Created case: %s", case_label)
+                provider.delivered.add(case.get("source_url", ""))
             except requests.HTTPError as e:
                 if e.response is not None and e.response.status_code == 409:
                     cases_skipped += 1
                     logger.debug("Skipped case (already exists): %s", case_label)
+                    provider.delivered.add(case.get("source_url", ""))
                 else:
                     cases_errors += 1
                     detail = ""

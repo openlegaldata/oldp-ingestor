@@ -133,6 +133,25 @@ the no-op default and can be wired in with the same three-call pattern:
 `should_skip()` before fetch, `record_failure()` on permanent parse error,
 `record_success()` on successful parse.
 
+## Skipping documents OLDP already has
+
+A provider with a long lookback lists the same decisions on every run. When
+the listing carries the text, that is cheap: the existing case comes back as
+409. When each decision needs its own download (a PDF), every run fetches the
+whole window again. A portal that rate-limits bursts then answers part of it
+with 403.
+
+The `DeliveredSet` (`providers/delivered.py`) records, per provider, the
+`source_url` of every case the API created (201) or already had (409). The CLI
+writes the records, so a case whose post failed is not recorded and is tried
+again next run. A provider opts in with `TRACK_DELIVERED = True` and checks
+`url in self.delivered` before downloading. It uses the same `--state-dir`
+(`OLDP_STATE_DIR`) as the `FailureTracker`, which writes
+`<state-dir>/delivered_<provider>.json`. Without a state dir it is a no-op.
+
+Wired in: `sn-ovg`. Deleting the file makes the next run fetch the whole
+window once and record it again.
+
 ## Cron operation
 
 For production use, wrap the ingestor in a cron-friendly script that tracks

@@ -7413,3 +7413,25 @@ def test_juris_wait_selector_includes_modern_classes():
         ".docLayoutText",  # legacy detail-page anchor preserved
     ):
         assert token in sel, f"{token} missing from WAIT_SELECTOR"
+
+
+def test_sn_ovg_skips_delivered_pdfs(monkeypatch):
+    from oldp_ingestor.providers.de.sn_ovg import SnOvgCaseProvider
+
+    assert SnOvgCaseProvider.TRACK_DELIVERED is True
+    cls = _sn_ovg_mock(monkeypatch, _SN_OVG_RESULTS)
+    fetched = []
+
+    def pdf(self, url):
+        fetched.append(url)
+        return f"Volltext aus {url} mit genug Inhalt"
+
+    monkeypatch.setattr(SnOvgCaseProvider, "_extract_text_from_pdf", pdf)
+    provider = cls(request_delay=0)
+    known = provider.get_cases()[1]["source_url"]
+    provider.delivered = {known}  # any container works
+    fetched.clear()
+
+    cases = provider.get_cases()
+    assert [c["file_number"] for c in cases] == ["3 B 36/26"]
+    assert known not in fetched and len(fetched) == 1

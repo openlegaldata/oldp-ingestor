@@ -55,7 +55,9 @@ The subject area in brackets (e.g. "Waffenrecht") is parsed but not sent. A row 
 
 ## Lookback
 
-`LOOKBACK_DAYS = 120`. The portal publishes two to three months after the decision date. On 2026-12-01 the newest listed decision was dated 2026-10-01, and August and September were still below the usual 25–35 a month. Each run downloads the PDFs in the window again (~100), and existing cases return 409.
+`LOOKBACK_DAYS = 120`. The portal publishes two to three months after the decision date. On 2026-12-01 the newest listed decision was dated 2026-10-01, and August and September were still below the usual 25–35 a month.
+
+`TRACK_DELIVERED = True`: with `--state-dir` set, rows whose PDF URL OLDP already has (from `delivered_sn-ovg.json`, see [politeness](../../politeness.md)) are skipped before download. Without it each run downloads the ~100 PDFs of the window again. The portal answers bursts with 403: in the 2026-12-03 backfill, 183 of 584 PDFs failed at the default 0.2 s delay and loaded fine minutes later. A 403 counts as transient, so the PDF is retried on the next run.
 
 ## Usage
 
