@@ -90,6 +90,20 @@ oldp-ingestor -v cases --provider sn --date-from 2025-01-01
 bash dev-deployment/ingest.sh cases sn
 ```
 
+## Coverage count
+
+`count_cases()` runs the same Playwright search as `get_cases()` (shared
+`_iter_result_pages()`) and pages through the results with "Vorwärts", counting
+rows without downloading PDFs. There is no hit counter. A page holds about 6
+rows, so a year of OLG Dresden decisions (168 in 2024) takes about 28 page loads.
+The browser is closed after each call.
+
+OLDP side: an explicit slug list of the ESAMOSplus courts (`olgdres`, the LGs
+Dresden/Leipzig/Zwickau and the 10 AGs; AG Stollberg has no OLDP court).
+`state_ids: [15]` would also match the OVG and VerfGH (counted by `sn-ovg` /
+`sn-verfgh`) and the Saxon specialised courts. Live check 2026-12: 2024 source
+168, all from OLG Dresden, vs. OLDP 152.
+
 ## Date Filtering
 
 Date filtering is server-side via Playwright form interaction with the ASP.NET

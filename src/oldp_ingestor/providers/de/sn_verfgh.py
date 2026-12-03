@@ -18,6 +18,7 @@ logger = logging.getLogger(__name__)
 
 SN_VERFGH_BASE_URL = "https://www.justiz.sachsen.de/esaver"
 SEARCH_ENDPOINT = f"{SN_VERFGH_BASE_URL}/answers.php"
+_NO_RESULTS = "keine Eintr"  # "Es wurden keine Einträge gefunden!"
 
 GERMAN_MONTHS = {
     "Januar": "01",
@@ -91,6 +92,9 @@ class SnVerfghCaseProvider(ScraperBaseClient, CaseProvider):
     # archive is ~10 decisions/month, so a wide window costs a few requests.
     LOOKBACK_DAYS = 90
 
+    COVERAGE_COURT_FILTER = {"slugs": ["verfgsn"]}
+    COVERAGE_NOTE = "answers.php result rows (one search per range)"
+
     SOURCE = {
         "name": "Verfassungsgerichtshof Sachsen",
         "homepage": "https://www.justiz.sachsen.de/esaver/",
@@ -111,8 +115,13 @@ class SnVerfghCaseProvider(ScraperBaseClient, CaseProvider):
         self.date_to = date_to or ""
         self.limit = limit
 
-    def _search(self) -> str:
-        """POST search and return HTML fragment with results."""
+    def _search(self, date_from: str | None = None, date_to: str | None = None) -> str:
+        """POST search and return HTML fragment with results.
+
+        Args:
+            date_from: Range start (YYYY-MM-DD); open-ended when empty.
+            date_to: Range end (YYYY-MM-DD); open-ended when empty.
+        """
         data = {
             "funkt": "search",
             "verfart": "",
@@ -122,8 +131,8 @@ class SnVerfghCaseProvider(ScraperBaseClient, CaseProvider):
             "stichwort": "",
             "entschart": "",
             "ecli": "",
-            "datumvon": self.date_from or "1990-01-01",
-            "datumbis": self.date_to or "2099-12-31",
+            "datumvon": date_from or "1990-01-01",
+            "datumbis": date_to or "2099-12-31",
         }
         resp = self._post(SEARCH_ENDPOINT, data=data)
         return resp.text
@@ -208,13 +217,30 @@ class SnVerfghCaseProvider(ScraperBaseClient, CaseProvider):
 
         return entries
 
+    def count_cases(self, date_from: str | None, date_to: str | None) -> int:
+        """Count the decisions the portal lists for a date range.
+
+        One ``answers.php`` search; every parsed result row counts (also
+        rows without a PDF, which :meth:`get_cases` skips).
+
+        Raises:
+            ValueError: The answer is neither a result list nor the portal's
+                "no entries" message (a changed page must not read as 0).
+        """
+        html = self._search(date_from, date_to)
+        if _NO_RESULTS in html:
+            return 0
+        if "tEntschList" not in html:
+            raise ValueError("answers.php returned no result list")
+        return len(self._parse_results(html))
+
     def get_cases(self) -> list[dict]:
         """Search VerfGH and fetch PDFs for content."""
         cases: list[dict] = []
 
         logger.info("Searching Sachsen VerfGH...")
         try:
-            html = self._search()
+            html = self._search(self.date_from, self.date_to)
         except requests.RequestException as exc:
             self.record_source_error("Search failed: %s", exc)
             return cases

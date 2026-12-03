@@ -53,6 +53,10 @@ COURTS = {
 
 HB_PAGE_SIZE = 100
 
+# OLDP slugs of the five courts in COURTS (Bremen's AG/LG/FG/SG/ArbG are not
+# published on these portals, so ``state_ids: [7]`` would over-match).
+HB_COVERAGE_SLUGS = ["olghb", "ovghb", "vg-bremen", "laghb", "stghhb"]
+
 
 class BremenCaseProvider(ScraperBaseClient, CaseProvider):
     """Fetches case law from Bremen court portals.
@@ -60,19 +64,16 @@ class BremenCaseProvider(ScraperBaseClient, CaseProvider):
     All five Bremen court portals use identical SixCMS HTML structure.
     Decisions are PDF-only; text is extracted via pymupdf.
 
-    Supports server-side date filtering via per-court portal date
-    parameters in the search URL. Client-side ``_is_within_date_range``
-    is used as a fallback to ensure precision.
+    The listings have no server-side date filter: every page is walked and
+    rows are filtered client-side by their ``data-date`` attribute.
 
     Args:
         court: Filter to single court key (olg, ovg, vg, lag, stgh).
             If None, all courts are scraped.
         date_from: Only include decisions on or after this date (YYYY-MM-DD).
-            Applied server-side via search URL parameters and client-side
-            via ``data-date`` row attribute comparison.
+            Applied client-side via the ``data-date`` row attribute.
         date_to: Only include decisions on or before this date (YYYY-MM-DD).
-            Applied server-side via search URL parameters and client-side
-            via ``data-date`` row attribute comparison.
+            Applied client-side via the ``data-date`` row attribute.
         limit: Maximum number of cases to return.
         request_delay: Delay in seconds between requests.
     """
@@ -81,6 +82,9 @@ class BremenCaseProvider(ScraperBaseClient, CaseProvider):
         "name": "Justiz Bremen",
         "homepage": "https://www.justiz.bremen.de",
     }
+
+    COVERAGE_COURT_FILTER = {"slugs": HB_COVERAGE_SLUGS}
+    COVERAGE_NOTE = "listing rows filtered by data-date (portals have no date search)"
 
     def __init__(
         self,
@@ -97,6 +101,7 @@ class BremenCaseProvider(ScraperBaseClient, CaseProvider):
         self.date_from = date_from or ""
         self.date_to = date_to or ""
         self.limit = limit
+        self._listing_dates_cache: dict[str, list[str]] = {}
 
     def _get_courts(self) -> list[dict]:
         """Return list of court configs to scrape."""
@@ -231,41 +236,78 @@ class BremenCaseProvider(ScraperBaseClient, CaseProvider):
                     return right.text_content().strip() or None
         return None
 
+    def _iter_listing_pages(self, court_cfg: dict):
+        """Yield ``(tree, rows)`` for each listing page of one court.
+
+        Pages are requested with ``skip`` in steps of ``HB_PAGE_SIZE``
+        until a page holds fewer rows. Request errors propagate.
+        """
+        skip = 0
+        while True:
+            tree = self._fetch_listing_page(
+                court_cfg["base_url"], court_cfg["path"], skip
+            )
+            rows = CSSSelector("tr.search-result")(tree)
+            yield tree, rows
+            if len(rows) < HB_PAGE_SIZE:
+                return
+            skip += HB_PAGE_SIZE
+
+    def _listing_dates(self, court_cfg: dict) -> list[str]:
+        """Return the ``data-date`` of every listed decision of one court.
+
+        Cached per instance, so counting several date ranges walks each
+        portal's listing only once.
+        """
+        key = court_cfg["base_url"]
+        if key not in self._listing_dates_cache:
+            self.base_url = key
+            self._listing_dates_cache[key] = [
+                row.get("data-date", "")
+                for _tree, rows in self._iter_listing_pages(court_cfg)
+                for row in rows
+            ]
+        return self._listing_dates_cache[key]
+
+    def count_cases(self, date_from: str | None, date_to: str | None) -> int:
+        """Count listed decisions per ``data-date`` across the court portals.
+
+        The portals have no date filter or per-range hit counter, so the
+        listing pages (100 rows each, no PDF/detail fetches) are walked and
+        each row's date compared with the range.
+        """
+        total = 0
+        for court_cfg in self._get_courts():
+            for date in self._listing_dates(court_cfg):
+                if date_from and date < date_from:
+                    continue
+                if date_to and date > date_to:
+                    continue
+                total += 1
+        return total
+
     def get_cases(self) -> list[dict]:
         """Scrape all configured courts and return cases."""
         cases: list[dict] = []
         courts = self._get_courts()
 
         for court_cfg in courts:
-            base_url = court_cfg["base_url"]
-            path = court_cfg["path"]
-            self.base_url = base_url
+            self.base_url = court_cfg["base_url"]
 
             logger.info("Scraping %s ...", court_cfg["court_name"])
 
-            skip = 0
-            while True:
-                try:
-                    tree = self._fetch_listing_page(base_url, path, skip)
-                except requests.RequestException as exc:
-                    logger.warning("Failed to fetch listing at skip=%d: %s", skip, exc)
-                    break
-
-                page_cases = self._parse_listing_rows(tree, court_cfg)
-
-                if not page_cases and skip > 0:
-                    break
-
-                for case in page_cases:
-                    cases.append(case)
-                    if self.limit and len(cases) >= self.limit:
-                        return cases
-
-                # Check if there are more pages
-                rows = CSSSelector("tr.search-result")(tree)
-                if len(rows) < HB_PAGE_SIZE:
-                    break
-
-                skip += HB_PAGE_SIZE
+            try:
+                for page_no, (tree, _rows) in enumerate(
+                    self._iter_listing_pages(court_cfg)
+                ):
+                    page_cases = self._parse_listing_rows(tree, court_cfg)
+                    if not page_cases and page_no > 0:
+                        break
+                    for case in page_cases:
+                        cases.append(case)
+                        if self.limit and len(cases) >= self.limit:
+                            return cases
+            except requests.RequestException as exc:
+                logger.warning("Failed to fetch listing: %s", exc)
 
         return cases

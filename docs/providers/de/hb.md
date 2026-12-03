@@ -75,10 +75,20 @@ Each row also has a `data-date` attribute (YYYY-MM-DD) used for date filtering.
 
 ## Date Filtering
 
-Date filtering is primarily server-side via per-court portal date parameters in
-the search URL. Client-side filtering using the `data-date` row attribute
-(``_is_within_date_range``) is applied as a fallback to ensure precision when
-the portal's server-side filtering is coarse.
+The listing URL has no date parameters: every listing page is walked and rows
+are filtered client-side by their `data-date` attribute.
+
+## Coverage count
+
+`count_cases()` (used by `oldp-ingestor coverage`) walks the listing pages of
+each selected court (100 rows per request, no PDF or detail fetches) and counts
+rows whose `data-date` falls in the range. The portals offer neither a date
+search nor a per-range hit counter. The dates are cached per provider instance,
+so counting several date buckets walks each listing only once.
+
+OLDP side: `COVERAGE_COURT_FILTER = {"slugs": ["olghb", "ovghb", "vg-bremen",
+"laghb", "stghhb"]}`, which covers the five portal courts only. `state_ids: [7]`
+would also match Bremen's AG/LG/FG/SG/ArbG, which these portals do not publish.
 
 ## Usage
 

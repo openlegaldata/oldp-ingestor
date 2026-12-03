@@ -67,6 +67,15 @@ oldp-ingestor -v cases --provider sn-verfgh --date-from 2025-01-01
 bash dev-deployment/ingest.sh cases sn-verfgh
 ```
 
+## Coverage count
+
+`count_cases()` sends one `answers.php` search (open sides default to
+1990-01-01 / 2099-12-31) and counts the parsed result rows, including rows
+without a PDF. If the answer holds neither a result list nor the "keine
+Einträge" message, it raises `ValueError` so that a changed page does not read
+as 0. OLDP side: `{"slugs": ["verfgsn"]}`. Live check 2026-12: 2024 source 125
+vs. OLDP 78. The whole archive holds 3266.
+
 ## Date Filtering
 
 Date filtering is server-side via AJAX search date parameters. The POST to
