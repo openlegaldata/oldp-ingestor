@@ -14,6 +14,7 @@ API docs: https://docs.rechtsinformationen.bund.de/
 """
 
 import logging
+import re
 
 import requests
 
@@ -31,6 +32,20 @@ logger = logging.getLogger(__name__)
 
 #: Base path of all case-law endpoints (list, detail, ``.html``, ``courts``).
 CASE_LAW_PATH = "/v1/rechtsprechung"
+
+# RIS lists some decisions before their text is published: the HTML body
+# then holds only the ``<h1 id="title">`` heading ("BAG, Urteil vom
+# 5. August 2026 - 7 AZR 288/24"), with norms and lower courts in the
+# ``<head>``. Such a case would be created with the heading as its only text
+# and never updated (existing cases come back as 409), so it is skipped and
+# picked up by a later run once the text is there.
+_TITLE_RE = re.compile(r"<h1\b[^>]*>.*?</h1>", re.DOTALL | re.IGNORECASE)
+_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _has_text_beyond_title(body: str) -> bool:
+    """Return True if *body* has any text outside the ``<h1>`` heading."""
+    return bool(_TAG_RE.sub("", _TITLE_RE.sub("", body)).strip())
 
 
 # All federal courts indexed by the RIS API. The codes match both the
@@ -191,6 +206,12 @@ class RISCaseProvider(LookupMixin, RISBaseClient, CaseProvider):
                     "Skipping %s: content too short (%d chars)",
                     document_number,
                     len(body),
+                )
+                return None
+            if not _has_text_beyond_title(body):
+                logger.info(
+                    "Skipping %s: no decision text yet (heading only)",
+                    document_number,
                 )
                 return None
             return body

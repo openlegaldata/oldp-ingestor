@@ -884,6 +884,53 @@ def test_ris_case_provider_skips_short_content(monkeypatch):
     assert len(cases) == 0
 
 
+def test_ris_case_provider_skips_heading_only(monkeypatch):
+    """A listed decision whose HTML holds only the title heading (text not
+    yet published) is skipped, so a later run can create it with text."""
+    list_response = {
+        "member": [
+            {
+                "item": {
+                    "documentNumber": doc,
+                    "courtName": "BAG",
+                    "fileNumbers": [fn],
+                    "decisionDate": "2026-08-05",
+                }
+            }
+            for doc, fn in (("KARE1", "7 AZR 288/24"), ("KARE2", "7 AZR 1/25"))
+        ],
+        "view": {},
+    }
+    heading_only = (
+        '<html><head><template id="vorgehendeEntscheidung"><ul>'
+        "<li>ArbG Hannover, Urteil vom 1. Februar 2024 - 4 Ca 75/23</li>"
+        "</ul></template><title>BAG, Urteil vom 5. August 2026</title></head>"
+        '<body>\n   <h1 id="title">\n  BAG, Urteil vom 5. August 2026 - '
+        "7 AZR 288/24\n  </h1>\n</body></html>"
+    )
+    with_text = (
+        '<html><body><h1 id="title">BAG, Urteil vom 5. August 2026 - '
+        "7 AZR 1/25</h1><h2>Tenor</h2><p>Die Revision wird "
+        "zurückgewiesen.</p></body></html>"
+    )
+
+    def mock_get_json(self, path, **params):
+        if path == "/v1/rechtsprechung":
+            return list_response
+        return {}
+
+    def mock_get_text(self, path):
+        return heading_only if "KARE1" in path else with_text
+
+    monkeypatch.setattr(RISBaseClient, "_get_json", mock_get_json)
+    monkeypatch.setattr(RISBaseClient, "_get_text", mock_get_text)
+
+    provider = RISCaseProvider(request_delay=0)
+    cases = provider.get_cases()
+
+    assert [c["file_number"] for c in cases] == ["7 AZR 1/25"]
+
+
 def test_ris_case_provider_skips_failed_html_fetch(monkeypatch):
     """Cases where HTML fetch fails are skipped."""
     import requests as req
