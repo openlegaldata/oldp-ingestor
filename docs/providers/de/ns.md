@@ -86,3 +86,26 @@ oldp-ingestor -v cases --provider ns --limit 10
   returns 404 (not an empty result page) past that boundary. The
   provider treats a 4xx on the search endpoint as end-of-pagination
   and logs at INFO instead of WARNING.
+
+## Coverage count
+
+`count_cases(date_from, date_to)` (used by `oldp-ingestor coverage`) reads the
+"Rechtsprechung" facet of the search sidebar
+(`aria-label="Rechtsprechung Filter N Ergebnisse bei diesem Filter"`), which
+reflects the active date filter. No decisions are fetched; one request per
+range (two for ranges of one or two days).
+
+Date parameter quirks (verified 2026-12-03 against the date-sorted listing):
+
+- `date` and `end_date_range` only filter when **both** are set.
+- `date=S` is an inclusive start, but `end_date_range=E` also includes
+  decisions dated E+1. The provider therefore sends `end_date_range=to-1`.
+- `end_date_range <= date` answers 404, as does an empty result
+  ("Es wurden keine passenden Dokumente gefunden."); 404 is read as 0.
+  Ranges of one or two days are computed as the difference of two cumulative
+  counts (`date=1900-01-01`, `end_date_range=day-1`).
+- Open ends use `1900-01-01` / `2099-12-31`; no dates sends no date parameters.
+
+Example: all case law 46,875; 2024: 1,091 (OLDP state 11: 1,008). The facet
+counts every Rechtsprechung document, including ones whose detail page is
+Cloudflare-blocked for the ingestor.

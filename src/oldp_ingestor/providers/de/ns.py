@@ -6,6 +6,7 @@ Data format: server-rendered HTML pages, GET-based search with query params.
 
 import logging
 import re
+from datetime import date, timedelta
 
 import lxml.html
 import requests
@@ -25,6 +26,12 @@ NS_MAX_PAGE = 5000
 # older still and the walk stops. Two pages tolerate a few same-day
 # decisions straddling a page boundary.
 NS_STALE_PAGES_STOP = 2
+NS_CASE_LAW_FILTER = "publicationform-ats-filter!ATS_Rechtsprechung"
+# Earliest/latest bounds for count_cases: voris applies ``date`` only together
+# with ``end_date_range`` (alone, both are ignored). 1900..2099 spans the whole
+# collection (verified 2026-12: 46875 with and without the bounds).
+NS_COUNT_MIN_DATE = "1900-01-01"
+NS_COUNT_MAX_DATE = "2099-12-31"
 
 # OLDP state id for Niedersachsen (matches the portal's jurisdiction).
 _NS_STATE_ID = 11
@@ -36,6 +43,13 @@ _NS_STATE_ID = 11
 _NS_RESULT_LINK_RE = re.compile(
     r'<h3><a href="(/browse/document/[a-f0-9-]{36})"[^>]*>([^<]+)</a></h3>'
 )
+# Facet entry of the active publication type in the search sidebar:
+# ``aria-label="Rechtsprechung Filter 1091 Ergebnisse bei diesem Filter"``.
+# It reflects every other active filter, including the date range.
+_NS_CASE_LAW_FACET_RE = re.compile(
+    r'aria-label="Rechtsprechung Filter (\d[\d.,]*) Ergebnisse'
+)
+_NS_NO_RESULTS_MARKER = "keine passenden Dokumente gefunden"
 _NS_LABEL_RE = re.compile(
     r"^(?P<court>[^,]+),\s*(?P<date>\d{1,2}\.\d{1,2}\.\d{4})\s*-\s*"
     r"(?P<az>[^-\n]+?)(?:\s*-\s*(?P<title>.*))?$"
@@ -75,6 +89,8 @@ class NsCaseProvider(LookupMixin, ScraperBaseClient, CaseProvider):
         cost="medium",
     )
 
+    COVERAGE_NOTE = "voris Rechtsprechung facet count (end date corrected by -1 day)"
+
     def __init__(
         self,
         date_from: str | None = None,
@@ -96,14 +112,7 @@ class NsCaseProvider(LookupMixin, ScraperBaseClient, CaseProvider):
         since VORIS ignores the date= param and returns 404 when
         combined with end_date_range.
         """
-        params = {
-            "query": "*",
-            "publicationtype": "publicationform-ats-filter!ATS_Rechtsprechung",
-            "sort_order": "date_desc",
-            "page": str(page),
-        }
-
-        resp = self._get(NS_SEARCH_PATH, params=params)
+        resp = self._get(NS_SEARCH_PATH, params=self._search_params(page=page))
 
         links = []
         seen = set()
@@ -114,6 +123,73 @@ class NsCaseProvider(LookupMixin, ScraperBaseClient, CaseProvider):
                 links.append(path)
 
         return links
+
+    @staticmethod
+    def _search_params(query: str = "*", page: int = 0, **extra) -> dict:
+        """Query parameters of a date-sorted case-law search on voris."""
+        return {
+            "query": query,
+            "publicationtype": NS_CASE_LAW_FILTER,
+            "sort_order": "date_desc",
+            "page": str(page),
+            **extra,
+        }
+
+    def _count_search(self, start: str | None, end_param: str | None) -> int:
+        """Return the case-law hit count of one voris search.
+
+        Args:
+            start: Value of the ``date`` parameter (YYYY-MM-DD) or ``None``.
+            end_param: Raw ``end_date_range`` value or ``None``. Both must be
+                set for voris to filter by date, and ``end_param`` must be
+                after ``start`` (else voris answers 404).
+
+        Raises:
+            ValueError: The page shows neither a count nor "no results".
+        """
+        extra = {}
+        if start and end_param:
+            extra = {"date": start, "end_date_range": end_param}
+        try:
+            resp = self._get(NS_SEARCH_PATH, params=self._search_params(**extra))
+        except requests.HTTPError as exc:
+            # voris answers an empty result set with 404 ("Es wurden keine
+            # passenden Dokumente gefunden.").
+            if exc.response is not None and exc.response.status_code == 404:
+                return 0
+            raise
+        match = _NS_CASE_LAW_FACET_RE.search(resp.text)
+        if match:
+            return int(re.sub(r"[.,]", "", match.group(1)))
+        if _NS_NO_RESULTS_MARKER in resp.text:
+            return 0
+        raise ValueError("voris search page has no Rechtsprechung hit count")
+
+    def _count_until(self, day: str) -> int:
+        """Number of decisions dated on or before *day* (YYYY-MM-DD)."""
+        return self._count_search(NS_COUNT_MIN_DATE, _shift_day(day, -1))
+
+    def count_cases(self, date_from: str | None, date_to: str | None) -> int:
+        """Read the voris "Rechtsprechung" facet count for a date range.
+
+        voris' ``end_date_range`` is off by one: ``end_date_range=E``
+        also returns decisions dated E+1 (verified 2026-12 against the
+        listing), while ``date`` is an exact inclusive start. The inclusive
+        range [from, to] is therefore queried as ``date=from``,
+        ``end_date_range=to-1``. voris rejects ``end_date_range <= date``
+        with a 404, so ranges of one or two days are computed as the
+        difference of two cumulative counts instead (two requests).
+        """
+        if not date_from and not date_to:
+            return self._count_search(None, None)
+        start = date_from or NS_COUNT_MIN_DATE
+        end = date_to or NS_COUNT_MAX_DATE
+        if end < start:
+            return 0
+        end_param = _shift_day(end, -1)
+        if end_param > start:
+            return self._count_search(start, end_param)
+        return max(self._count_until(end) - self._count_until(_shift_day(start, -1)), 0)
 
     def _get_field_value(self, dl_element, field_name: str) -> str:
         """Extract field value from a <dl> element by matching <dt> text.
@@ -332,13 +408,9 @@ class NsCaseProvider(LookupMixin, ScraperBaseClient, CaseProvider):
         if not file_number:
             raise ValueError("voris lookup requires file_number (ecli not supported)")
 
-        params = {
-            "query": f'"{file_number}"',
-            "publicationtype": "publicationform-ats-filter!ATS_Rechtsprechung",
-            "sort_order": "date_desc",
-            "page": "0",
-        }
-        resp = self._get(NS_SEARCH_PATH, params=params)
+        resp = self._get(
+            NS_SEARCH_PATH, params=self._search_params(query=f'"{file_number}"')
+        )
         norm_target = self._normalise_az(file_number)
 
         candidates: list[dict] = []
@@ -385,3 +457,8 @@ class NsCaseProvider(LookupMixin, ScraperBaseClient, CaseProvider):
         except Exception as exc:
             logger.warning("Failed to parse voris case %s: %s", case_url, exc)
             return None
+
+
+def _shift_day(iso_date: str, days: int) -> str:
+    """Return *iso_date* (YYYY-MM-DD) moved by *days*."""
+    return (date.fromisoformat(iso_date) + timedelta(days=days)).isoformat()

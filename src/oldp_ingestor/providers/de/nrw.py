@@ -21,6 +21,10 @@ NRW_BASE_URL = "https://nrwesuche.justiz.nrw.de"
 NRW_SEARCH_URL = f"{NRW_BASE_URL}/index.php"
 NRW_PER_PAGE = 100
 NRW_MAX_PAGE = 1600
+# Open ends for count_cases: NRWE ignores von/bis unless both are set.
+# 1900..2099 spans the whole database (verified 2026-12: 214406 either way).
+NRW_COUNT_MIN_DATE = "1900-01-01"
+NRW_COUNT_MAX_DATE = "2099-12-31"
 
 # OLDP state id for Nordrhein-Westfalen. Used by the lookup capability
 # to resolve the provider's court coverage at runtime against the OLDP
@@ -63,6 +67,8 @@ class NrwCaseProvider(LookupMixin, ScraperBaseClient, CaseProvider):
         cost="medium",
     )
 
+    COVERAGE_NOTE = "NRWE search hit counter by decision date"
+
     def __init__(
         self,
         court_type: str | None = None,
@@ -96,28 +102,25 @@ class NrwCaseProvider(LookupMixin, ScraperBaseClient, CaseProvider):
             return f"{parts[2]}.{parts[1]}.{parts[0]}"
         return iso_date
 
-    def _search_page(self, page: int) -> list[str]:
-        """POST search form and extract case paths from results.
+    @staticmethod
+    def _search_form_data(**overrides) -> dict:
+        """Return the NRWE search form fields with *overrides* applied.
 
-        Uses the extended search (advanced_search=true) with date fields
-        when date_from/date_to are set. The #von and #bis form fields
-        accept DD.MM.YYYY format.
+        Shared by listing, lookup and counting so all three submit the
+        same form the portal's own UI sends.
         """
-        page_str = str(page)
-        use_advanced = bool(self.date_from or self.date_to)
-
         data = {
-            "gerichtstyp": self.court_type,
+            "gerichtstyp": "",
             "von2": "",
             "q": "*",
             "absenden": "Suchen",
             "schlagwoerter": "",
             "method": "stem",
-            "von": self._to_german_date(self.date_from) if self.date_from else "",
+            "von": "",
             "aktenzeichen": "",
-            "bis": self._to_german_date(self.date_to) if self.date_to else "",
+            "bis": "",
             "bis2": "",
-            "advanced_search": "true" if use_advanced else "false",
+            "advanced_search": "false",
             "sortieren_nach": "datum_absteigend",
             "date": "",
             "qSize": NRW_PER_PAGE,
@@ -125,12 +128,37 @@ class NrwCaseProvider(LookupMixin, ScraperBaseClient, CaseProvider):
             "gerichtsort": "",
             "validFrom": "",
             "gerichtsbarkeit": "",
-            f"page{page_str}": page_str,
         }
+        data.update(overrides)
+        return data
 
+    def _post_search(self, page: int = 1, **overrides) -> lxml.html.HtmlElement:
+        """POST the search form for result *page* and return the parsed tree.
+
+        Applies the provider's court type and date range (as an advanced
+        search, the only mode that honours ``von``/``bis``) unless
+        *overrides* replace them.
+        """
+        fields = {
+            "gerichtstyp": self.court_type,
+            "von": self._to_german_date(self.date_from) if self.date_from else "",
+            "bis": self._to_german_date(self.date_to) if self.date_to else "",
+            "advanced_search": "true" if (self.date_from or self.date_to) else "false",
+            f"page{page}": str(page),
+        }
+        fields.update(overrides)
+        data = self._search_form_data(**fields)
         resp = self._post(f"{NRW_SEARCH_URL}#solrNrwe", data=data)
+        return lxml.html.fromstring(resp.text)
 
-        tree = lxml.html.fromstring(resp.text)
+    def _search_page(self, page: int) -> list[str]:
+        """POST search form and extract case paths from results.
+
+        Uses the extended search (advanced_search=true) with date fields
+        when date_from/date_to are set. The #von and #bis form fields
+        accept DD.MM.YYYY format.
+        """
+        tree = self._post_search(page)
         links = []
         for link in CSSSelector(".einErgebnis a")(tree):
             href = link.attrib.get("href", "")
@@ -138,6 +166,40 @@ class NrwCaseProvider(LookupMixin, ScraperBaseClient, CaseProvider):
                 links.append(href)
 
         return links
+
+    @staticmethod
+    def _parse_hit_count(tree) -> int:
+        """Parse ``Es wurden <strong>N</strong> Dokumente ... gefunden``.
+
+        Raises:
+            ValueError: The page has no ``#anzahlGefunden`` counter.
+        """
+        nodes = tree.xpath('//*[@id="anzahlGefunden"]')
+        if not nodes:
+            raise ValueError("NRWE result page has no hit counter")
+        match = re.search(r"\d[\d.,]*", nodes[0].text_content())
+        if not match:
+            raise ValueError("NRWE hit counter has no number")
+        return int(re.sub(r"[.,]", "", match.group(0)))
+
+    def count_cases(self, date_from: str | None, date_to: str | None) -> int:
+        """Read the NRWE hit counter for a decision-date range.
+
+        One POST (``qSize=1``) per call; the court type filter applies.
+        NRWE ignores ``von``/``bis`` unless both are set (either alone
+        yields no hits), so an open end is filled with
+        :data:`NRW_COUNT_MIN_DATE` / :data:`NRW_COUNT_MAX_DATE`. Both
+        ``None`` submits the plain search (all documents).
+        """
+        if date_from or date_to:
+            fields = {
+                "von": self._to_german_date(date_from or NRW_COUNT_MIN_DATE),
+                "bis": self._to_german_date(date_to or NRW_COUNT_MAX_DATE),
+                "advanced_search": "true",
+            }
+        else:
+            fields = {"von": "", "bis": "", "advanced_search": "false"}
+        return self._parse_hit_count(self._post_search(1, qSize=1, **fields))
 
     def _get_field_value(self, tree, field_name: str) -> str:
         """Extract field value from NRW HTML div structure."""
@@ -314,29 +376,15 @@ class NrwCaseProvider(LookupMixin, ScraperBaseClient, CaseProvider):
         if not file_number:
             raise ValueError("NRW lookup requires file_number (ecli not supported)")
 
-        data = {
-            "gerichtstyp": "",
-            "von2": "",
-            "q": "*",
-            "absenden": "Suchen",
-            "schlagwoerter": "",
-            "method": "stem",
-            "von": "",
-            "aktenzeichen": file_number,
-            "bis": "",
-            "bis2": "",
-            "advanced_search": "true",
-            "sortieren_nach": "datum_absteigend",
-            "date": "",
-            "qSize": max(int(limit) * 2, 20),
-            "entscheidungsart": "",
-            "gerichtsort": "",
-            "validFrom": "",
-            "gerichtsbarkeit": "",
-            "page1": "1",
-        }
-        resp = self._post(f"{NRW_SEARCH_URL}#solrNrwe", data=data)
-        tree = lxml.html.fromstring(resp.text)
+        tree = self._post_search(
+            1,
+            gerichtstyp="",
+            von="",
+            bis="",
+            aktenzeichen=file_number,
+            advanced_search="true",
+            qSize=max(int(limit) * 2, 20),
+        )
 
         candidates: list[dict] = []
         for link in CSSSelector(".einErgebnis a")(tree):

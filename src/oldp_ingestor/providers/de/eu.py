@@ -113,6 +113,13 @@ class EuCaseProvider(ScraperBaseClient, CaseProvider):
         "homepage": "https://eur-lex.europa.eu/",
     }
 
+    # OLDP state "Europäische Union" (courts EuGH, EuG, EuGöD).
+    COVERAGE_COURT_FILTER = {"state_ids": [19]}
+    COVERAGE_NOTE = (
+        "distinct ECLIs in CELLAR by document date (all languages; OLDP only "
+        "keeps those with German text)"
+    )
+
     def __init__(
         self,
         username: str = "",
@@ -134,26 +141,38 @@ class EuCaseProvider(ScraperBaseClient, CaseProvider):
 
     def _build_sparql_query(self, limit: int, offset: int) -> str:
         """Build SPARQL query for ECLI search with optional date filters."""
-        filters = []
-        if self.date_from:
-            filters.append(f'FILTER(?date >= "{self.date_from}"^^xsd:date)')
-        if self.date_to:
-            filters.append(f'FILTER(?date <= "{self.date_to}"^^xsd:date)')
-        filter_clause = "\n  ".join(filters)
-
-        return f"""\
-PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>
-PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
-SELECT DISTINCT ?ecli ?date ?celex
-WHERE {{
-  ?work cdm:case-law_ecli ?ecli .
-  ?work cdm:work_date_document ?date .
-  ?work cdm:resource_legal_id_celex ?celex .
-  {filter_clause}
-}}
+        return (
+            _sparql_query(
+                "SELECT DISTINCT ?ecli ?date ?celex", self.date_from, self.date_to
+            )
+            + f"""
 ORDER BY DESC(?date)
 LIMIT {limit}
 OFFSET {offset}"""
+        )
+
+    def _sparql_select(self, query: str) -> dict:
+        """Run *query* against the CELLAR SPARQL endpoint, return its JSON."""
+        resp = self._get(
+            CELLAR_SPARQL_URL,
+            params={"query": query, "format": "application/json"},
+        )
+        return resp.json()
+
+    def count_cases(self, date_from: str | None, date_to: str | None) -> int:
+        """Count distinct ECLIs in CELLAR for a document-date range.
+
+        Runs the listing query of :meth:`_search_eclis` as one
+        ``COUNT(DISTINCT ?ecli)`` SPARQL query, so the number matches what
+        an ingest of the range would list (after its ECLI dedup).
+        """
+        data = self._sparql_select(
+            _sparql_query("SELECT (COUNT(DISTINCT ?ecli) AS ?n)", date_from, date_to)
+        )
+        bindings = data.get("results", {}).get("bindings", [])
+        if not bindings or "n" not in bindings[0]:
+            raise ValueError("SPARQL count response has no ?n binding")
+        return int(bindings[0]["n"]["value"])
 
     def _search_eclis(self) -> list[dict]:
         """Search CELLAR SPARQL endpoint for ECLI identifiers and metadata.
@@ -176,10 +195,19 @@ OFFSET {offset}"""
             query = self._build_sparql_query(page_size, offset)
 
             try:
-                resp = self._get(
+                data = self._sparql_select(query)
+            except ValueError as exc:
+                # Malformed/partial JSON body — treat the same as a network
+                # drop: end the run cleanly with what we have.
+                logger.warning(
+                    "SPARQL response was not valid JSON at offset %d for %s: %s — "
+                    "treating as end-of-run, returning %d ECLI(s) collected so far",
+                    offset,
                     CELLAR_SPARQL_URL,
-                    params={"query": query, "format": "application/json"},
+                    exc,
+                    len(results),
                 )
+                break
             except (
                 requests.RequestException,
                 ConnectionError,
@@ -195,21 +223,6 @@ OFFSET {offset}"""
                     offset,
                     CELLAR_SPARQL_URL,
                     type(exc).__name__,
-                    exc,
-                    len(results),
-                )
-                break
-
-            try:
-                data = resp.json()
-            except ValueError as exc:
-                # Malformed/partial JSON body — treat the same as a network
-                # drop: end the run cleanly with what we have.
-                logger.warning(
-                    "SPARQL response was not valid JSON at offset %d for %s: %s — "
-                    "treating as end-of-run, returning %d ECLI(s) collected so far",
-                    offset,
-                    CELLAR_SPARQL_URL,
                     exc,
                     len(results),
                 )
@@ -455,6 +468,31 @@ OFFSET {offset}"""
                 break
 
         return cases
+
+
+def _sparql_query(select: str, date_from: str | None, date_to: str | None) -> str:
+    """SPARQL *select* over sector-6 works (ECLI, date, CELEX) in a date range.
+
+    Shared by the paginated listing and the coverage count so both see the
+    same set of decisions. Either date may be empty/``None`` (open end).
+    """
+    filters = []
+    if date_from:
+        filters.append(f'FILTER(?date >= "{date_from}"^^xsd:date)')
+    if date_to:
+        filters.append(f'FILTER(?date <= "{date_to}"^^xsd:date)')
+    filter_clause = "\n  ".join(filters)
+
+    return f"""\
+PREFIX cdm: <http://publications.europa.eu/ontology/cdm#>
+PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+{select}
+WHERE {{
+  ?work cdm:case-law_ecli ?ecli .
+  ?work cdm:work_date_document ?date .
+  ?work cdm:resource_legal_id_celex ?celex .
+  {filter_clause}
+}}"""
 
 
 def _parse_eclis_from_sparql(json_data: dict) -> list[str]:

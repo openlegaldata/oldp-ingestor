@@ -139,3 +139,17 @@ fallback in case EUR-Lex deploys WAF blocking again.
   actionable signal (prod 2026-05-28..06-04: ~30 warnings/week of
   exclusively-expected 404s). HTTP 5xx / 202 / WAF challenges keep
   their original log levels.
+
+## Coverage count
+
+`count_cases(date_from, date_to)` (used by `oldp-ingestor coverage`) runs the
+listing SPARQL query (same triple patterns and `?date` filters, shared via
+`_sparql_query()`) as a single `SELECT (COUNT(DISTINCT ?ecli) AS ?n)` against
+CELLAR — matching the ingest's ECLI deduplication. The OLDP side uses
+`COVERAGE_COURT_FILTER = {"state_ids": [19]}` (Europäische Union).
+
+Caveats: the count covers every ECLI-bearing sector-6 work in CELLAR (judgments,
+orders, AG opinions, ...) by `work_date_document`; the ingest skips documents
+without a German HTML rendition or a parseable CELEX case number, and
+`get_cases` caps a run at 10,000 ECLIs. Verified 2026-12-03: 2024 → 1,687
+ECLIs (OLDP: 103); all dates → 47,048.
