@@ -227,6 +227,14 @@ listing holds ~600 decisions (under the 1,000 `INGEST_LIMIT`). Existing ones
 return 409 and count as skipped. The legislation provider keeps the 7-day
 default, because laws appear within days of their date.
 
+**Decisions listed before their text:** RIS lists some decisions (seen for BAG
+and BSG) while the HTML holds only the `<h1 id="title">` heading, with norms
+and lower courts in the `<head>`. The provider skips such a decision ("no
+decision text yet") instead of creating a case whose text is the heading. An
+existing case is never updated (409), so a created heading-only case would
+stay that way. A skipped decision is created by a later run within the 90-day
+window, once RIS has the text.
+
 ## Request volume estimates
 
 Each **law book** costs: 1 list page request + 1 expression detail + N article
