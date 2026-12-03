@@ -1,8 +1,11 @@
 """Provider for Sächsisches Oberverwaltungsgericht Bautzen.
 
-Fetches case law from justiz.sachsen.de/ovgentschweb/.
-Simple PHP app: POST search returns all results on one page,
-document detail pages have structured metadata, content is PDF.
+Fetches case law from justiz.sachsen.de/ovgentschweb/. Since the portal
+relaunch (2026-11; the old ``searchlist.phtml`` / ``document.phtml`` pages
+return 404) the search is a single POST to ``answers.php`` with a day-level
+date range. The result list carries everything but the text: file number,
+decision type, date, subject area, the official Leitsatz (if any) and the
+PDF link. The text comes from the PDF.
 """
 
 import logging
@@ -17,27 +20,29 @@ from oldp_ingestor.providers.scraper_common import ScraperBaseClient
 logger = logging.getLogger(__name__)
 
 SN_OVG_BASE_URL = "https://www.justiz.sachsen.de/ovgentschweb"
+SN_OVG_COURT_NAME = "Sächsisches Oberverwaltungsgericht"
+
+# "3 B 36/26, Beschluss vom 01.10.2026 (Waffenrecht)". The file number part
+# can list several numbers ("4 A 1/25, 4 A 2/25"), hence the greedy group;
+# the subject area in brackets can contain commas, but follows the date.
+_HEADING_RE = re.compile(
+    r"^(?P<file_number>.+), (?P<type>\S+) vom (?P<date>\d{1,2}\.\d{1,2}\.\d{4})"
+    r"(?: \((?P<area>.*)\))?$"
+)
+_NO_RESULTS = "keine Eintr"  # "Es wurden keine Einträge gefunden!"
 
 
 class SnOvgCaseProvider(ScraperBaseClient, CaseProvider):
     """Fetches case law from the Sachsen OVG decision database.
 
-    Uses POST-based search. All results are returned on a single page
-    (no server-side pagination). Document details and PDF links are
-    fetched per document.
-
-    Supports server-side date filtering via the ``datum`` POST parameter
-    in year-only format (YYYY or YYYY-YYYY range). The portal does not
-    support day-level server-side filtering, so day-level precision is
-    applied client-side via ``_is_within_date_range``.
+    One POST to ``answers.php`` (``funkt=search``) with ``datumvon`` /
+    ``datumbis`` (ISO dates, honoured server-side at day level) returns all
+    matching decisions on one page. Each decision's PDF is then downloaded
+    and its text extracted.
 
     Args:
         date_from: Only include decisions on or after this date (YYYY-MM-DD).
-            Year is extracted and sent as ``datum`` POST parameter for
-            server-side filtering. Day-level filtering applied client-side.
         date_to: Only include decisions on or before this date (YYYY-MM-DD).
-            Year is extracted and sent as ``datum`` POST parameter for
-            server-side filtering. Day-level filtering applied client-side.
         limit: Maximum number of cases to return.
         request_delay: Delay in seconds between requests.
     """
@@ -46,6 +51,12 @@ class SnOvgCaseProvider(ScraperBaseClient, CaseProvider):
         "name": "Sächsisches Oberverwaltungsgericht",
         "homepage": "https://www.justiz.sachsen.de/ovgentschweb/",
     }
+
+    # The portal publishes two to three months after the decision date
+    # (2026-12-01: newest listed decision dated 2026-10-01; September and
+    # August still below the usual 25-35 a month). Each run re-downloads the
+    # PDFs in the window (~100) and existing cases come back as 409.
+    LOOKBACK_DAYS = 120
 
     def __init__(
         self,
@@ -62,218 +73,138 @@ class SnOvgCaseProvider(ScraperBaseClient, CaseProvider):
         self.date_to = date_to or ""
         self.limit = limit
 
-    def _build_datum_param(self) -> str:
-        """Build the datum form parameter for date range filtering.
+    def _search(self) -> list[dict]:
+        """POST the search and parse the result list.
 
-        The OVG search supports YYYY and YYYY-YYYY year ranges.
-        DD.MM.YYYY-DD.MM.YYYY ranges return 0 results (not supported).
+        Returns one dict per listed decision with ``doc_id`` (PDF file stem),
+        ``file_number``, ``type``, ``date`` (ISO), ``area``, ``abstract``
+        (Leitsatz or None) and ``pdf_url`` (None if the row has no PDF).
+        Raises ``ValueError`` if the answer is neither a result list nor the
+        portal's "no entries" message, so a changed page is not mistaken for
+        an empty one.
         """
-        from_year = self.date_from[:4] if self.date_from else ""
-        to_year = self.date_to[:4] if self.date_to else ""
-
-        if from_year and to_year:
-            if from_year == to_year:
-                return from_year
-            return f"{from_year}-{to_year}"
-        if from_year:
-            # Just the year — the search interprets this as "from this year onwards"
-            return from_year
-        if to_year:
-            return f"1990-{to_year}"
-        return ""
+        data = {
+            "funkt": "search",
+            "verfart": "",
+            "feldnorm": "",
+            "feldgrund": "",
+            "akz": "",
+            "stichwort": "",
+            "datumvon": self.date_from,
+            "datumbis": self.date_to,
+            "ecli": "",
+            "entschart": "",
+        }
+        text = self._post("/answers.php", data=data).text
+        if _NO_RESULTS in text:
+            return []
+        if "tEntschList" not in text:
+            raise ValueError("answers.php returned no result list")
+        return self._parse_results(text)
 
     @staticmethod
-    def _iso_to_german(iso_date: str) -> str:
-        """Convert YYYY-MM-DD to D.M.YYYY."""
-        parts = iso_date.split("-")
-        if len(parts) == 3:
-            return f"{int(parts[2])}.{int(parts[1])}.{parts[0]}"
-        return iso_date
-
-    def _search(self) -> list[str]:
-        """POST search and extract document IDs from results.
-
-        Returns list of numeric document IDs.
-        """
-        data = {"aktenzeichen": "*"}
-        datum = self._build_datum_param()
-        if datum:
-            data["datum"] = datum
-
-        resp = self._post("/searchlist.phtml", data=data)
-        text = resp.text
-
-        # Extract IDs from popupDocument('ID') calls — deduplicate preserving order
-        seen: set[str] = set()
-        ids: list[str] = []
-        for m in re.finditer(r"popupDocument\('(\d+)'\)", text):
-            doc_id = m.group(1)
-            if doc_id not in seen:
-                seen.add(doc_id)
-                ids.append(doc_id)
-        return ids
-
-    def _fetch_document(self, doc_id: str) -> tuple[dict | None, bool, bool]:
-        """Fetch document detail page and extract case data.
-
-        Returns ``(case_or_None, permanent_failure, out_of_window)``:
-          * ``case_or_None``: parsed case dict or None
-          * ``permanent_failure``: True when the URL is structurally broken
-            and should be fed to the FailureTracker (vs a transient
-            network/PDF error that should be retried next run).
-          * ``out_of_window``: True when the document parsed fine but its
-            decision date sits outside the configured ``date_from`` /
-            ``date_to`` window — the caller surfaces this in an end-of-run
-            summary so "Found 0 case(s)" no longer hides what happened.
-        """
-        url = f"/document.phtml?id={doc_id}"
-        try:
-            resp = self._get(url)
-        except requests.RequestException as exc:
-            logger.warning("Failed to fetch document %s: %s", doc_id, exc)
-            return None, False, False  # network → transient
-
-        tree = lxml.html.fromstring(resp.text)
-
-        # Header: bold div with court, type, file_number on separate lines
-        header_div = tree.xpath('//td[@class="schattiert gross"]//div[@style]')
-        if not header_div:
-            logger.warning("No header found for document %s", doc_id)
-            return None, True, False
-
-        from lxml import etree
-
-        header_html = etree.tostring(header_div[0], encoding="unicode", method="html")
-        parts = re.split(r"<br\s*/?>", header_html, flags=re.IGNORECASE)
-        header_lines = [self.strip_tags(p).strip() for p in parts]
-        header_lines = [line for line in header_lines if line]
-
-        if len(header_lines) < 3:
-            logger.warning(
-                "Incomplete header for document %s: %s", doc_id, header_lines
+    def _parse_results(html_text: str) -> list[dict]:
+        tree = lxml.html.fromstring(html_text)
+        entries: list[dict] = []
+        for cell in tree.xpath('//table[@id="tEntschList"]//td[h4]'):
+            heading = " ".join(cell.xpath("string(h4)").split())
+            m = _HEADING_RE.match(heading)
+            if not m:
+                logger.warning("Unparsed OVG result heading: %r", heading)
+                continue
+            abstract = None
+            ls = cell.xpath('.//p[starts-with(@id, "lst_")]')
+            if ls:
+                abstract = " ".join(ls[0].text_content().split()) or None
+            pdf_url = None
+            doc_id = None
+            for href in cell.xpath('.//a[contains(@href, "documents/")]/@href'):
+                if href.lower().endswith(".pdf"):
+                    path = href[2:] if href.startswith("./") else href.lstrip("/")
+                    pdf_url = f"{SN_OVG_BASE_URL}/{path}"
+                    doc_id = path.rsplit("/", 1)[-1][: -len(".pdf")]
+                    break
+            entries.append(
+                {
+                    "doc_id": doc_id,
+                    "file_number": m.group("file_number").strip(),
+                    "type": m.group("type"),
+                    "date": "{2}-{1:0>2}-{0:0>2}".format(*m.group("date").split(".")),
+                    "area": m.group("area"),
+                    "abstract": abstract,
+                    "pdf_url": pdf_url,
+                }
             )
-            return None, True, False
+        return entries
 
-        court_name = header_lines[0]
-        case_type = header_lines[1]
-        file_number = header_lines[2]
+    def _build_case(self, entry: dict) -> tuple[dict | None, bool]:
+        """Download the PDF of one entry and build the case dict.
 
-        # Date: right-aligned TD in the header table
-        date_cells = tree.xpath(
-            '//td[@class="schattiert gross"]//td[@align="right"]/text()'
-        )
-        date_raw = date_cells[0].strip() if date_cells else ""
-        date = self.parse_german_date(date_raw) if date_raw else ""
-
-        # Client-side date filtering — out-of-window is not a failure
-        if self.date_from and date and date < self.date_from:
-            return None, False, True
-        if self.date_to and date and date > self.date_to:
-            return None, False, True
-
-        # Leitsatz: text after "Leitsatz:" in the dedicated table row
-        abstract = None
-        leitsatz_cells = tree.xpath("//table/td")
-        for cell in leitsatz_cells:
-            cell_text = cell.text_content().strip()
-            if cell_text.startswith("Leitsatz:"):
-                abstract_text = cell_text[len("Leitsatz:") :].strip()
-                if abstract_text:
-                    abstract = abstract_text
-
-        # PDF link: <a href="documents/XXX.pdf">
-        pdf_link = None
-        for link in tree.xpath('//a[contains(@href, "documents/")]'):
-            href = link.get("href", "")
-            if href.endswith(".pdf"):
-                pdf_link = href
-                break
-
-        # Fetch PDF content
-        content = ""
-        pdf_failed = False
-        if pdf_link:
-            pdf_url = f"{SN_OVG_BASE_URL}/{pdf_link}"
-            try:
-                content = self._extract_text_from_pdf(pdf_url)
-            except requests.RequestException as exc:
-                # Upstream 5xx / network — transient, retry next run.
-                logger.warning("Failed to extract PDF for %s: %s", file_number, exc)
-                pdf_failed = True
-            except Exception as exc:
-                logger.warning("Failed to extract PDF for %s: %s", file_number, exc)
+        Returns ``(case_or_None, permanent_failure)``. A network or server
+        error on the PDF is transient; an unreadable or empty PDF is
+        permanent.
+        """
+        try:
+            content = self._extract_text_from_pdf(entry["pdf_url"])
+        except requests.RequestException as exc:
+            logger.warning("Failed to fetch PDF for %s: %s", entry["file_number"], exc)
+            return None, False
+        except Exception as exc:
+            logger.warning(
+                "Failed to extract PDF for %s: %s", entry["file_number"], exc
+            )
+            return None, True
 
         if not content or len(content) < 10:
-            logger.debug("No content for document %s, skipping", doc_id)
-            # If the PDF was a network failure leave it transient; otherwise
-            # the document page genuinely has no/short content (permanent).
-            return None, not pdf_failed, False
+            logger.debug("No content in PDF for %s, skipping", entry["file_number"])
+            return None, True
 
         case: dict = {
-            "court_name": court_name,
-            "file_number": file_number,
-            "date": date,
+            "court_name": SN_OVG_COURT_NAME,
+            "file_number": entry["file_number"],
+            "date": entry["date"],
             "content": content,
-            # PDF is where content came from if present, otherwise the doc page
-            "source_url": pdf_url if pdf_link else f"{SN_OVG_BASE_URL}{url}",
+            "source_url": entry["pdf_url"],
+            "type": entry["type"],
         }
-
-        if case_type:
-            case["type"] = case_type
-        if abstract:
-            case["abstract"] = abstract
-
-        return case, False, False
+        if entry["abstract"]:
+            case["abstract"] = entry["abstract"]
+        return case, False
 
     def get_cases(self) -> list[dict]:
-        """Search OVG and fetch individual document pages."""
+        """Search the OVG portal and fetch the PDF of each listed decision."""
         cases: list[dict] = []
-        date_filtered = 0
 
         logger.info("Searching OVG Bautzen...")
         try:
-            doc_ids = self._search()
-        except requests.RequestException as exc:
+            entries = self._search()
+        except (requests.RequestException, ValueError) as exc:
             self.record_source_error("Search failed: %s", exc)
             return cases
 
-        logger.info("Found %d document(s)", len(doc_ids))
+        logger.info("Found %d document(s)", len(entries))
 
-        for doc_id in doc_ids:
-            if self.failure_tracker.should_skip(doc_id):
+        for entry in entries:
+            if not entry["pdf_url"]:
+                logger.info("No PDF listed for %s, skipping", entry["file_number"])
+                continue
+            # The server filters by day; this only guards against a portal
+            # that ignores the range.
+            if not self._is_within_date_range(entry["date"]):
+                continue
+            if self.failure_tracker.should_skip(entry["doc_id"]):
                 continue
 
-            try:
-                case, permanent_failure, out_of_window = self._fetch_document(doc_id)
-            except Exception as exc:
-                logger.warning("Failed to process document %s: %s", doc_id, exc)
-                self.failure_tracker.record_failure(doc_id, exc)
-                continue
-
+            case, permanent_failure = self._build_case(entry)
             if case is not None:
-                self.failure_tracker.record_success(doc_id)
+                self.failure_tracker.record_success(entry["doc_id"])
                 cases.append(case)
-            elif out_of_window:
-                date_filtered += 1
             elif permanent_failure:
                 self.failure_tracker.record_failure(
-                    doc_id, "structural failure parsing document"
+                    entry["doc_id"], "PDF without usable text"
                 )
 
             if self.limit and len(cases) >= self.limit:
                 break
-
-        # Surface the date-filter outcome — without this, "Found 0 case(s)"
-        # at the end of the run looks indistinguishable from a parsing
-        # failure even though the OVG search only supports year-level
-        # ``datum`` filtering and day-level pruning happens here.
-        if date_filtered:
-            logger.info(
-                "Excluded %d/%d document(s) by date range (date_from=%s date_to=%s)",
-                date_filtered,
-                len(doc_ids),
-                self.date_from or "-",
-                self.date_to or "-",
-            )
 
         return cases

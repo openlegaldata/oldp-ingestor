@@ -5538,6 +5538,15 @@ def test_hb_get_cases_all_courts(monkeypatch):
 # --- SnOvgCaseProvider (Sachsen OVG) ---
 # ===================================================================
 
+_SN_OVG_RESULTS = """\
+<h2>Ergebnisse f&uuml;r die Suche nach: <i>Datum von 01.09.2026</i></h2>
+<p style="font-weight: Bold;">Es wurden 3 Eintr&auml;ge gefunden!</p>
+<table id="tEntschList"> <tr> <td><b>1.&nbsp;</b></td><td><h4>3 B 36/26, Beschluss vom 01.10.2026 (Waffenrecht)</h4><p><a href="./documents/26B36.B01.pdf">vollst&auml;ndiger Text</a></p> </td> </tr>
+<tr> <td colspan="2">&nbsp;</td> </tr>
+<tr> <td><b>2.&nbsp;</b></td><td><h4>4 B 203/26, Beschluss vom 22.09.2026 (Gewerbe-, Handwerks-, Gastst&auml;tten-, Sonn- u. Feiertagsrecht)</h4><p><b>Amtlicher Leitsatz</b>&nbsp;<small id="ls_2">(anzeigen)</small></p> <p id="lst_2" class="ls_v"><br /> Begehrt ein Unternehmen die Er&ouml;ffnung eines Gesch&auml;ftskontos.</p><p><a href="./documents/26B203.B01.pdf">vollst&auml;ndiger Text</a></p> </td> </tr>
+<tr> <td><b>3.&nbsp;</b></td><td><h4>4 A 1/25, 4 A 2/25, Urteil vom 5.8.2026</h4><p>kein Text</p></td> </tr>
+</table>"""
+
 
 def test_sn_ovg_provider_inherits_correctly():
     from oldp_ingestor.providers.de.sn_ovg import SnOvgCaseProvider
@@ -5547,332 +5556,135 @@ def test_sn_ovg_provider_inherits_correctly():
     assert issubclass(SnOvgCaseProvider, ScraperBaseClient)
 
 
-def test_sn_ovg_parse_document():
-    """Test document detail page parsing using fixture."""
-    import os
-
+def test_sn_ovg_parse_results():
     from oldp_ingestor.providers.de.sn_ovg import SnOvgCaseProvider
 
-    fixture_path = os.path.join(
-        os.path.dirname(__file__), "resources", "sn_ovg", "1.html"
+    entries = SnOvgCaseProvider._parse_results(_SN_OVG_RESULTS)
+    assert len(entries) == 3
+    first, second, third = entries
+    assert first == {
+        "doc_id": "26B36.B01",
+        "file_number": "3 B 36/26",
+        "type": "Beschluss",
+        "date": "2026-10-01",
+        "area": "Waffenrecht",
+        "abstract": None,
+        "pdf_url": "https://www.justiz.sachsen.de/ovgentschweb/documents/26B36.B01.pdf",
+    }
+    # A comma in the subject area does not end up in the file number.
+    assert second["file_number"] == "4 B 203/26"
+    assert second["area"].startswith("Gewerbe-, Handwerks-")
+    assert (
+        second["abstract"]
+        == "Begehrt ein Unternehmen die Eröffnung eines Geschäftskontos."
     )
-    with open(fixture_path) as f:
-        html_str = f.read()
-
-    provider = SnOvgCaseProvider(request_delay=0)
-
-    # Mock _get to return fixture HTML
-    class FakeResp:
-        status_code = 200
-        text = html_str
-
-        def raise_for_status(self):
-            pass
-
-    provider._request_with_retry = lambda *a, **kw: FakeResp()
-    provider._extract_text_from_pdf = lambda url: "<p>PDF text from OVG</p>"
-
-    case, permanent, out_of_window = provider._fetch_document("7816")
-
-    assert case is not None
-    assert permanent is False
-    assert out_of_window is False
-    assert case["court_name"] == "Sächsisches Oberverwaltungsgericht Bautzen"
-    assert case["file_number"] == "3 C 90/21"
-    assert case["date"] == "2026-02-02"
-    assert case["type"] == "Urteil"
-    assert "Normenkontrollantrag" in case["abstract"]
-    assert "PDF text" in case["content"]
+    # Joined file numbers, no subject area, no PDF.
+    assert third["file_number"] == "4 A 1/25, 4 A 2/25"
+    assert third["type"] == "Urteil"
+    assert third["date"] == "2026-08-05"
+    assert third["pdf_url"] is None and third["doc_id"] is None
 
 
-def test_sn_ovg_fetch_document_date_filtered_signals_out_of_window():
-    """Date-filtered docs must be signalled distinctly from parse failures
-    so ``get_cases`` can surface the count at end-of-run (prod 2026-05-28..
-    06-04 saw "Found 0 case(s)" every day with no breakdown — every doc
-    was being filtered out by ``date_from`` and the user couldn't tell
-    that from a parser bug).
-    """
-    import os
-
+def _sn_ovg_mock(monkeypatch, search_text, posts=None):
     from oldp_ingestor.providers.de.sn_ovg import SnOvgCaseProvider
-
-    fixture_path = os.path.join(
-        os.path.dirname(__file__), "resources", "sn_ovg", "1.html"
-    )
-    with open(fixture_path) as f:
-        html_str = f.read()
-
-    # date_from after the fixture's decision date (2026-02-02)
-    provider = SnOvgCaseProvider(date_from="2026-12-01", request_delay=0)
 
     class FakeResp:
         status_code = 200
-        text = html_str
 
-        def raise_for_status(self):
-            pass
-
-    provider._request_with_retry = lambda *a, **kw: FakeResp()
-
-    case, permanent, out_of_window = provider._fetch_document("7816")
-
-    assert case is None
-    assert permanent is False
-    assert out_of_window is True
-
-
-def test_sn_ovg_search(monkeypatch):
-    """Test search POST and ID extraction."""
-    from oldp_ingestor.providers.de.sn_ovg import SnOvgCaseProvider
-
-    search_html = """<html><body>
-    <TABLE><TD>
-    <A HREF="javascript:popupDocument('7816');">Aktenzeichen: 3 C 90/21</A>
-    </TD></TABLE>
-    <TABLE><TD>
-    <A HREF="javascript:popupDocument('7295');">Aktenzeichen: 5 B 249/23</A>
-    </TD></TABLE>
-    </body></html>"""
-
-    class FakeResp:
-        status_code = 200
-        text = search_html
-
-        def raise_for_status(self):
-            pass
-
-    monkeypatch.setattr(
-        SnOvgCaseProvider, "_request_with_retry", lambda self, *a, **kw: FakeResp()
-    )
-
-    provider = SnOvgCaseProvider(request_delay=0)
-    ids = provider._search()
-    assert ids == ["7816", "7295"]
-
-
-def test_sn_ovg_iso_to_german():
-    from oldp_ingestor.providers.de.sn_ovg import SnOvgCaseProvider
-
-    assert SnOvgCaseProvider._iso_to_german("2026-01-15") == "15.1.2026"
-    assert SnOvgCaseProvider._iso_to_german("invalid") == "invalid"
-
-
-def test_sn_ovg_build_datum_param():
-    from oldp_ingestor.providers.de.sn_ovg import SnOvgCaseProvider
-
-    # Same year → just the year
-    p1 = SnOvgCaseProvider(
-        date_from="2025-01-01", date_to="2025-12-31", request_delay=0
-    )
-    assert p1._build_datum_param() == "2025"
-
-    # Different years → year range
-    p1b = SnOvgCaseProvider(
-        date_from="2024-01-01", date_to="2025-12-31", request_delay=0
-    )
-    assert p1b._build_datum_param() == "2024-2025"
-
-    # From only → just the from year
-    p2 = SnOvgCaseProvider(date_from="2025-06-01", request_delay=0)
-    assert p2._build_datum_param() == "2025"
-
-    # No dates → empty
-    p3 = SnOvgCaseProvider(request_delay=0)
-    assert p3._build_datum_param() == ""
-
-    # To only → range from 1990
-    p4 = SnOvgCaseProvider(date_to="2025-12-31", request_delay=0)
-    assert p4._build_datum_param() == "1990-2025"
-
-
-def test_sn_ovg_document_no_pdf_skips():
-    """Documents without PDF content should be skipped."""
-    from oldp_ingestor.providers.de.sn_ovg import SnOvgCaseProvider
-
-    html = """<HTML><BODY>
-    <TABLE><TR VALIGN="TOP"><TD CLASS="schattiert gross">
-    <TABLE WIDTH="100%"><TR VALIGN="TOP">
-    <TD><div style="font-weight:bold";>
-    Court Name<BR />Beschluss<BR />1 B 1/24<BR /></div></TD>
-    <TD ALIGN="right">01.01.2024</TD>
-    </TR></TABLE></TD></TR>
-    <TR><TD><TABLE><TD>Leitsatz:<br /><br />Test</TD></TABLE></TD></TR>
-    <TR VALIGN="bottom"><TD CLASS="schattiert gross">
-    <TABLE WIDTH="100%">
-    <TR VALIGN="top"><TD WIDTH="120">Verweise / Links:</TD>
-    <TD><A HREF="documents/test.pdf" target="_blank">Volltext</A></TD>
-    </TR></TABLE></TD></TR>
-    </TABLE></BODY></HTML>"""
-
-    class FakeResp:
-        status_code = 200
-        text = html
-
-        def raise_for_status(self):
-            pass
-
-    provider = SnOvgCaseProvider(request_delay=0)
-    provider._request_with_retry = lambda *a, **kw: FakeResp()
-    provider._extract_text_from_pdf = lambda url: ""  # empty
-
-    case, permanent, out_of_window = provider._fetch_document("1")
-    assert case is None
-    # No PDF / empty content is structural → permanent failure
-    assert permanent is True
-    assert out_of_window is False
-
-
-def test_sn_ovg_get_cases_with_mock(monkeypatch):
-    """Full OVG integration test with mocked HTTP."""
-    import os
-
-    from oldp_ingestor.providers.de.sn_ovg import SnOvgCaseProvider
-
-    fixture_path = os.path.join(
-        os.path.dirname(__file__), "resources", "sn_ovg", "1.html"
-    )
-    with open(fixture_path) as f:
-        doc_html = f.read()
-
-    search_html = """<html><body>
-    <TABLE><TD>
-    <A HREF="javascript:popupDocument('7816');">Aktenzeichen: 3 C 90/21</A>
-    </TD></TABLE>
-    </body></html>"""
-
-    call_count = [0]
-
-    class FakeResp:
-        status_code = 200
-        text = ""
+        def __init__(self, text):
+            self.text = text
 
         def raise_for_status(self):
             pass
 
     def mock_request(self, method, url, **kwargs):
-        call_count[0] += 1
-        resp = FakeResp()
-        if method == "POST":
-            resp.text = search_html
-        else:
-            resp.text = doc_html
-        return resp
+        if posts is not None:
+            posts.append((method, url, kwargs.get("data")))
+        return FakeResp(search_text)
 
     monkeypatch.setattr(SnOvgCaseProvider, "_request_with_retry", mock_request)
     monkeypatch.setattr(
         SnOvgCaseProvider,
         "_extract_text_from_pdf",
-        lambda self, url: "<p>PDF text content</p>",
+        lambda self, url: f"Volltext aus {url} mit genug Inhalt",
     )
+    return SnOvgCaseProvider
 
-    provider = SnOvgCaseProvider(limit=1, request_delay=0)
+
+def test_sn_ovg_get_cases(monkeypatch):
+    posts = []
+    cls = _sn_ovg_mock(monkeypatch, _SN_OVG_RESULTS, posts)
+    provider = cls(date_from="2026-09-01", date_to="2026-12-01", request_delay=0)
     cases = provider.get_cases()
 
-    assert len(cases) == 1
-    assert cases[0]["court_name"] == "Sächsisches Oberverwaltungsgericht Bautzen"
-    assert cases[0]["file_number"] == "3 C 90/21"
-    assert cases[0]["date"] == "2026-02-02"
+    # One POST with the day-level range; the row without PDF is skipped.
+    assert len(posts) == 1
+    method, url, data = posts[0]
+    assert method == "POST" and url.endswith("/answers.php")
+    assert data["funkt"] == "search"
+    assert data["datumvon"] == "2026-09-01" and data["datumbis"] == "2026-12-01"
+    assert [c["file_number"] for c in cases] == ["3 B 36/26", "4 B 203/26"]
+    case = cases[1]
+    assert case["court_name"] == "Sächsisches Oberverwaltungsgericht"
+    assert case["date"] == "2026-09-22"
+    assert case["type"] == "Beschluss"
+    assert case["abstract"].startswith("Begehrt")
+    assert case["source_url"].endswith("/documents/26B203.B01.pdf")
+    assert "abstract" not in cases[0]
 
 
-def test_sn_ovg_get_cases_with_date_filter(monkeypatch):
-    """OVG integration test with date filters to cover datum param building."""
-    import os
+def test_sn_ovg_get_cases_limit_and_client_side_range(monkeypatch):
+    cls = _sn_ovg_mock(monkeypatch, _SN_OVG_RESULTS)
+    assert len(cls(limit=1, request_delay=0).get_cases()) == 1
+    # A portal ignoring the range is caught client-side.
+    cases = cls(date_from="2026-09-30", request_delay=0).get_cases()
+    assert [c["file_number"] for c in cases] == ["3 B 36/26"]
 
-    from oldp_ingestor.providers.de.sn_ovg import SnOvgCaseProvider
 
-    fixture_path = os.path.join(
-        os.path.dirname(__file__), "resources", "sn_ovg", "1.html"
+def test_sn_ovg_no_results(monkeypatch):
+    cls = _sn_ovg_mock(
+        monkeypatch, "<h2>Ergebnisse</h2><p>Es wurden keine Eintr&auml;ge gefunden!</p>"
     )
-    with open(fixture_path) as f:
-        doc_html = f.read()
-
-    search_html = """<html><body>
-    <TABLE><TD>
-    <A HREF="javascript:popupDocument('7816');">Aktenzeichen: 3 C 90/21</A>
-    </TD></TABLE>
-    </body></html>"""
-
-    post_data_captured = []
-
-    class FakeResp:
-        status_code = 200
-        text = ""
-
-        def raise_for_status(self):
-            pass
-
-    def mock_request(self, method, url, **kwargs):
-        resp = FakeResp()
-        if method == "POST":
-            post_data_captured.append(kwargs.get("data", {}))
-            resp.text = search_html
-        else:
-            resp.text = doc_html
-        return resp
-
-    monkeypatch.setattr(SnOvgCaseProvider, "_request_with_retry", mock_request)
-    monkeypatch.setattr(
-        SnOvgCaseProvider,
-        "_extract_text_from_pdf",
-        lambda self, url: "<p>PDF text content</p>",
-    )
-
-    provider = SnOvgCaseProvider(
-        date_from="2025-01-01", date_to="2026-12-31", limit=1, request_delay=0
-    )
-    cases = provider.get_cases()
-
-    assert len(cases) == 1
-    # Verify the datum parameter was passed correctly
-    assert len(post_data_captured) == 1
-    assert "datum" in post_data_captured[0]
-    assert post_data_captured[0]["datum"] == "2025-2026"
+    provider = cls(request_delay=0)
+    assert provider.get_cases() == []
+    assert provider.source_errors == 0
 
 
-def test_sn_ovg_search_failure(monkeypatch):
-    """Search failure should return empty list."""
+def test_sn_ovg_unexpected_page_is_source_error(monkeypatch):
+    cls = _sn_ovg_mock(monkeypatch, "<html><body>Wartungsarbeiten</body></html>")
+    provider = cls(request_delay=0)
+    assert provider.get_cases() == []
+    assert provider.source_errors == 1
+
+
+def test_sn_ovg_pdf_failures(monkeypatch):
     import requests
 
     from oldp_ingestor.providers.de.sn_ovg import SnOvgCaseProvider
 
-    def mock_request(self, method, url, **kwargs):
-        raise requests.RequestException("Connection refused")
+    cls = _sn_ovg_mock(monkeypatch, _SN_OVG_RESULTS)
+    failures = []
 
-    monkeypatch.setattr(SnOvgCaseProvider, "_request_with_retry", mock_request)
+    def pdf(self, url):
+        if "26B36" in url:
+            raise requests.ConnectionError("down")  # transient
+        return ""  # empty PDF: permanent
 
-    provider = SnOvgCaseProvider(request_delay=0)
-    cases = provider.get_cases()
-    assert cases == []
+    monkeypatch.setattr(SnOvgCaseProvider, "_extract_text_from_pdf", pdf)
+    provider = cls(request_delay=0)
+    monkeypatch.setattr(
+        provider.failure_tracker,
+        "record_failure",
+        lambda doc_id, error: failures.append(doc_id),
+    )
+    assert provider.get_cases() == []
+    assert failures == ["26B203.B01"]
 
 
-def test_sn_ovg_document_fetch_failure(monkeypatch):
-    """Individual document fetch failure should be skipped."""
+def test_sn_ovg_lookback_days():
     from oldp_ingestor.providers.de.sn_ovg import SnOvgCaseProvider
 
-    search_html = """<html><body>
-    <A HREF="javascript:popupDocument('999');">Test</A>
-    </body></html>"""
-
-    class FakeResp:
-        status_code = 200
-        text = search_html
-
-        def raise_for_status(self):
-            pass
-
-    call_count = [0]
-
-    def mock_request(self, method, url, **kwargs):
-        call_count[0] += 1
-        if call_count[0] == 1:
-            return FakeResp()
-        raise Exception("Server error")
-
-    monkeypatch.setattr(SnOvgCaseProvider, "_request_with_retry", mock_request)
-
-    provider = SnOvgCaseProvider(limit=1, request_delay=0)
-    cases = provider.get_cases()
-    assert cases == []
+    assert SnOvgCaseProvider.LOOKBACK_DAYS == 120
 
 
 # ===================================================================

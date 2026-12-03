@@ -37,7 +37,7 @@ src/oldp_ingestor/
 │   │   ├── ns.py             # NsCaseProvider — Niedersachsen (NI-VORIS)
 │   │   ├── eu.py             # EuCaseProvider — EU courts (EUR-Lex)
 │   │   ├── hb.py             # BremenCaseProvider — Bremen (5 SixCMS portals + PDF)
-│   │   ├── sn_ovg.py         # SnOvgCaseProvider — Sachsen OVG Bautzen (PHP + PDF)
+│   │   ├── sn_ovg.py         # SnOvgCaseProvider — Sachsen OVG Bautzen (answers.php + PDF)
 │   │   ├── sn.py             # SnCaseProvider — Sachsen ESAMOSplus (Playwright + PDF)
 │   │   ├── sn_verfgh.py      # SnVerfghCaseProvider — Sachsen VerfGH (AJAX + PDF)
 │   │   └── juris.py          # JurisCaseProvider + 10 state variants (juris-hosted portals)
@@ -68,7 +68,7 @@ docs/
     │   ├── ns.md              # Niedersachsen (NI-VORIS)
     │   ├── eu.md              # EUR-Lex (EU courts)
     │   ├── hb.md              # Bremen (5 SixCMS portals + PDF)
-    │   ├── sn_ovg.md          # Sachsen OVG Bautzen (PHP + PDF)
+    │   ├── sn_ovg.md          # Sachsen OVG Bautzen (answers.php + PDF)
     │   ├── sn.md              # Sachsen ESAMOSplus (Playwright + PDF)
     │   ├── sn_verfgh.md       # Sachsen VerfGH (AJAX + PDF)
     │   └── juris.md           # Juris state portals (10 variants, Playwright)
@@ -289,7 +289,7 @@ make ingest-all                    # run all providers
 8. **Late publishers need `LOOKBACK_DAYS`**: `scripts/ingest.sh` derives
    `--date-from` from a rolling window (default 7 days). Providers whose source
    publishes weeks after the decision date set a class-level `LOOKBACK_DAYS`
-   (currently ns 60, sn 90, sn-verfgh 90, juris-* 90, ris (cases) 90, rii 90), exposed via `oldp-ingestor providers`
+   (currently ns 60, sn 90, sn-verfgh 90, sn-ovg 120, juris-* 90, ris (cases) 90, rii 90), exposed via `oldp-ingestor providers`
    as `lookback_days`. `INGEST_WINDOW_DAYS` still overrides both.
 9. **The Docker image installs from `uv.lock`**: the Dockerfile builds the
    image from `uv export --locked` (hash-checked) and then installs the wheel
