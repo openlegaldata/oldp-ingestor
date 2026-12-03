@@ -74,6 +74,11 @@ class RiiCaseProvider(ScraperBaseClient, PlaywrightBaseClient, CaseProvider):
         request_delay: Delay in seconds between requests.
     """
 
+    # Same courts and publication lag as RIS cases (``ris_cases``): weeks to
+    # months after the decision date, so the 7-day default finds almost
+    # nothing (0-2 decisions per run in November 2026 out of ~70 listed).
+    LOOKBACK_DAYS = 90
+
     SOURCE = {
         "name": "Rechtsprechung im Internet (RII)",
         "homepage": "https://www.rechtsprechung-im-internet.de",

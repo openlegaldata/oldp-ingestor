@@ -217,6 +217,16 @@ results. The case provider additionally re-checks dates client-side and stops
 paginating at the first decision older than `--date-from` (the legacy
 `/v1/case-law` endpoint ignored its date parameters).
 
+**Cron window (cases):** `RISCaseProvider.LOOKBACK_DAYS = 90`, so `scripts/ingest.sh`
+passes `--date-from` 90 days back. The federal courts publish weeks to months
+after the decision date. On 2026-12-01 RIS listed 70 decisions dated November
+and 218 dated October, against ~350 a month once complete. With the former
+7-day default the daily run saw almost none of them, and OLDP got 3–67 federal
+decisions a month from March to September 2026 out of 300–420. A 90-day
+listing holds ~600 decisions (under the 1,000 `INGEST_LIMIT`). Existing ones
+return 409 and count as skipped. The legislation provider keeps the 7-day
+default, because laws appear within days of their date.
+
 ## Request volume estimates
 
 Each **law book** costs: 1 list page request + 1 expression detail + N article

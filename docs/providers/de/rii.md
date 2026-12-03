@@ -70,16 +70,17 @@ bash dev-deployment/ingest.sh cases rii
 
 ## Date Filtering
 
-Date filtering is server-side via the Playwright extended search form. When
-`--date-from` / `--date-to` CLI flags are provided, the provider:
+With `--date-from` / `--date-to`, the provider sends an HTTP GET to the
+`Suchportlet2` search with `dateFrom` / `dateTo` (DD.MM.YYYY, converted from
+ISO). The jPortal backend honours them. Results are sorted oldest-first and
+paginated 26 per page until two empty pages. No Playwright is needed.
 
-1. Opens the search page with Playwright
-2. Clicks "Entscheidungssuche", then "Erweiterte Suche" to reveal date fields
-3. Fills `#dateFrom` / `#dateTo` inputs (DD.MM.YYYY format, converted from ISO)
-4. Submits the form — the portal returns only matching results
+When no dates are set, it falls back to the HTTP-only per-court listing.
 
-When no dates are set, falls back to the fast HTTP-only per-court listing
-(no Playwright needed).
+**Cron window:** `RiiCaseProvider.LOOKBACK_DAYS = 90`. The courts are the same
+as RIS cases, with the same publication lag of weeks to months after the
+decision date. With the 7-day default a run found 0–2 decisions (November
+2026, while ~70 dated November were listed). See [ris.md](ris.md).
 
 ## Known Quirks
 
