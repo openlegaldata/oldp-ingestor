@@ -10,6 +10,7 @@ complexity. Content is PDF-only.
 import logging
 import re
 import time
+from collections.abc import Iterator
 
 import lxml.html
 
@@ -38,6 +39,24 @@ COURTS = {
     "Amtsgericht Eilenburg": "1027",
     "Amtsgericht Torgau": "1028",
     "Landgericht Zwickau": "1029",
+}
+
+# OLDP slug of each court in COURTS. "Amtsgericht Stollberg" has no OLDP court.
+SN_OLDP_SLUGS = {
+    "Oberlandesgericht Dresden": "olgdres",
+    "Amtsgericht Döbeln": "ag-dobeln",
+    "Amtsgericht Bautzen": "ag-bautzen",
+    "Amtsgericht Dresden": "ag-dresden",
+    "Landgericht Dresden": "lg-dresden",
+    "Amtsgericht Dippoldiswalde": "ag-dippoldiswalde",
+    "Amtsgericht Meißen": "ag-meien",
+    "Amtsgericht Pirna": "ag-pirna",
+    "Amtsgericht Riesa": "ag-riesa",
+    "Amtsgericht Leipzig": "ag-leipzig",
+    "Landgericht Leipzig": "lg-leipzig",
+    "Amtsgericht Eilenburg": "ag-eilenburg",
+    "Amtsgericht Torgau": "ag-torgau",
+    "Landgericht Zwickau": "lg-zwickau",
 }
 
 # Reverse map: value -> court name
@@ -69,6 +88,13 @@ class SnCaseProvider(PlaywrightBaseClient, CaseProvider):
     # ESAMOSplus publishes with long delays (2026-11-21: newest decision in a
     # 90-day window was dated 2026-09-28; the 7-day window never found any).
     LOOKBACK_DAYS = 90
+
+    # OLDP slugs of the courts in SN_OLDP_SLUGS (ESAMOSplus only covers the
+    # ordinary courts). Explicit slugs, because ``state_ids: [15]`` would
+    # also match the OVG and VerfGH (sn-ovg / sn-verfgh) and the Saxon
+    # specialised courts.
+    COVERAGE_COURT_FILTER = {"slugs": sorted(set(SN_OLDP_SLUGS.values()))}
+    COVERAGE_NOTE = "search result rows, paged through (~6 per page)"
 
     SOURCE = {
         "name": "ESAMOSplus Sachsen",
@@ -198,6 +224,93 @@ class SnCaseProvider(PlaywrightBaseClient, CaseProvider):
 
         return rows
 
+    @classmethod
+    def coverage_court_filter_for(cls, court: str) -> dict | None:
+        """``--court "Landgericht Dresden"`` (a key of COURTS) counts its slug."""
+        slug = SN_OLDP_SLUGS.get(court)
+        return {"slugs": [slug]} if slug else None
+
+    def _iter_result_pages(
+        self, page, date_from: str | None, date_to: str | None
+    ) -> Iterator[list[dict]]:
+        """Submit the search on *page* and yield the parsed rows page by page.
+
+        Applies the provider's ``court`` filter and the given date range
+        (YYYY-MM-DD, either may be ``None``). The next result page is only
+        requested once the consumer asks for it, so callers can click the
+        document buttons of the current page in between.
+        """
+        logger.info("Loading ESAMOSplus search page...")
+        page.goto(SEARCH_URL, timeout=60000)
+        page.wait_for_selector("#DV1_C24", timeout=30000)
+
+        # Set court filter if specified
+        if self.court:
+            court_value = COURTS.get(self.court)
+            if court_value:
+                page.select_option("#DV1_C39", court_value)
+                time.sleep(1)  # Wait for auto-postback
+
+        # Set date range
+        if date_from:
+            page.fill("#DV1_C34", self._iso_to_german(date_from))
+        if date_to:
+            page.fill("#DV1_C35", self._iso_to_german(date_to))
+
+        logger.info("Submitting search...")
+        page.click("#DV1_C24")
+        page.wait_for_load_state("networkidle", timeout=30000)
+
+        # After search, results may appear in DV13_Table (search results)
+        # or remain in DV16_Table (latest decisions). Check for DV13 first.
+        if page.query_selector("#DV13_Table"):
+            table_id = "DV13_Table"
+        else:
+            table_id = "DV16_Table"
+
+        while True:
+            if self.request_delay > 0:
+                time.sleep(self.request_delay)
+
+            entries = self._parse_results_table(page.content(), table_id)
+            logger.info("Parsed %d entries from %s", len(entries), table_id)
+            if not entries:
+                return
+            yield entries
+
+            next_btn = page.query_selector(
+                'input[type="submit"][value="Vorwärts"]:not([disabled])'
+            )
+            if not next_btn:
+                return
+            next_btn.click()
+            page.wait_for_load_state("networkidle", timeout=30000)
+
+    def count_cases(self, date_from: str | None, date_to: str | None) -> int:
+        """Count the result rows of one search, paging with "Vorwärts".
+
+        The result list has no hit counter, so every result page (about six
+        rows each) is loaded; no PDFs are downloaded.
+
+        Only rows dated inside the range count. When a search renders no
+        result table, the page still shows its "latest decisions" table
+        (``DV16_Table``); counting those rows would turn an empty range into
+        a non-zero count.
+        """
+        self._ensure_browser()
+        page = self._context.new_page()
+        try:
+            return sum(
+                1
+                for entries in self._iter_result_pages(page, date_from, date_to)
+                for entry in entries
+                if (not date_from or entry.get("date", "") >= date_from)
+                and (not date_to or entry.get("date", "") <= date_to)
+            )
+        finally:
+            page.close()
+            self.close()
+
     def get_cases(self) -> list[dict]:
         """Navigate ESAMOSplus, search, and extract cases."""
         import pymupdf
@@ -207,47 +320,7 @@ class SnCaseProvider(PlaywrightBaseClient, CaseProvider):
         page = self._context.new_page()
 
         try:
-            # Navigate to search page
-            logger.info("Loading ESAMOSplus search page...")
-            page.goto(SEARCH_URL, timeout=60000)
-            page.wait_for_selector("#DV1_C24", timeout=30000)
-
-            # Set court filter if specified
-            if self.court:
-                court_value = COURTS.get(self.court)
-                if court_value:
-                    page.select_option("#DV1_C39", court_value)
-                    time.sleep(1)  # Wait for auto-postback
-
-            # Set date range
-            if self.date_from:
-                page.fill("#DV1_C34", self._iso_to_german(self.date_from))
-            if self.date_to:
-                page.fill("#DV1_C35", self._iso_to_german(self.date_to))
-
-            # Click search
-            logger.info("Submitting search...")
-            page.click("#DV1_C24")
-            page.wait_for_load_state("networkidle", timeout=30000)
-
-            # After search, results may appear in DV13_Table (search results)
-            # or remain in DV16_Table (latest decisions). Check for DV13 first.
-            if page.query_selector("#DV13_Table"):
-                table_id = "DV13_Table"
-            else:
-                table_id = "DV16_Table"
-
-            while True:
-                if self.request_delay > 0:
-                    time.sleep(self.request_delay)
-
-                html = page.content()
-                entries = self._parse_results_table(html, table_id)
-                logger.info("Parsed %d entries from %s", len(entries), table_id)
-
-                if not entries:
-                    break
-
+            for entries in self._iter_result_pages(page, self.date_from, self.date_to):
                 for entry in entries:
                     doc_btn_name = entry.pop("doc_btn_name", "")
                     if not doc_btn_name:
@@ -290,16 +363,6 @@ class SnCaseProvider(PlaywrightBaseClient, CaseProvider):
                     cases.append(entry)
                     if self.limit and len(cases) >= self.limit:
                         return cases
-
-                # Try next page
-                next_btn = page.query_selector(
-                    'input[type="submit"][value="Vorwärts"]:not([disabled])'
-                )
-                if not next_btn:
-                    break
-
-                next_btn.click()
-                page.wait_for_load_state("networkidle", timeout=30000)
 
         except Exception as exc:
             self.record_source_error("ESAMOSplus scraping failed: %s", exc)

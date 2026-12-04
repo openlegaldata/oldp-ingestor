@@ -82,6 +82,22 @@ The POST also includes a `__RequestVerificationToken` (ASP.NET CSRF token)
 extracted from the search form HTML. The server returns only results matching
 the requested date range.
 
+## Coverage Count
+
+`count_cases(date_from, date_to)` (used by `oldp-ingestor coverage`) runs the
+same search as the ingestion (`/Search/Filter/DOKTYP/rspr`, then the CSRF
+token and `POST /Search` with `DatumVon`/`DatumBis` when dates are given) and
+reads the hit list header `4146 Treffer in 4146 Gerichtsentscheidungen`
+(2-3 requests, no paging). "keine Übereinstimmungen gefunden" yields 0; a page
+with neither raises. The search state lives in the server-side session, so the
+session cookies are cleared before each count.
+
+Caveat: counts every listed decision, including ones the ingestor may skip
+(empty content, parse failures).
+
+Live check (2026-12-03): 2024 → 4,146 vs. OLDP 3,592 (`court__state=4`); all
+dates → 27,424 vs. 18,232.
+
 ## Known Quirks
 
 - **ISO-8859-1 encoding**: The XML inside the ZIP is ISO-8859-1 encoded. The

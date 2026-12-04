@@ -227,6 +227,8 @@ def test_make_case_provider_ris(monkeypatch):
 
 def test_make_law_provider_gii(monkeypatch, tmp_path):
     monkeypatch.setenv("OLDP_API_URL", "http://localhost:8000")
+    # Settings are read at import; the module may already be loaded.
+    monkeypatch.setattr("oldp_ingestor.settings.OLDP_API_URL", "http://localhost:8000")
     monkeypatch.setenv("OLDP_API_TOKEN", "tok")
     from oldp_ingestor.cli import _make_law_provider
     from oldp_ingestor.providers.de.gii import GiiLawProvider
@@ -1592,6 +1594,8 @@ def test_make_sink_json_file_requires_output_dir():
 
 def test_make_sink_default_is_api(monkeypatch):
     monkeypatch.setenv("OLDP_API_URL", "http://localhost:8000")
+    # Settings are read at import; the module may already be loaded.
+    monkeypatch.setattr("oldp_ingestor.settings.OLDP_API_URL", "http://localhost:8000")
     monkeypatch.setenv("OLDP_API_TOKEN", "test-token")
 
     from oldp_ingestor.cli import _make_sink
@@ -1607,6 +1611,8 @@ def test_make_sink_default_is_api(monkeypatch):
 def test_make_sink_no_attr_defaults_to_api(monkeypatch):
     """FakeArgs without sink attribute defaults to api sink."""
     monkeypatch.setenv("OLDP_API_URL", "http://localhost:8000")
+    # Settings are read at import; the module may already be loaded.
+    monkeypatch.setattr("oldp_ingestor.settings.OLDP_API_URL", "http://localhost:8000")
     monkeypatch.setenv("OLDP_API_TOKEN", "test-token")
 
     from oldp_ingestor.cli import _make_sink

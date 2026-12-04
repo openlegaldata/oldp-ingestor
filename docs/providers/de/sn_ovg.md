@@ -59,6 +59,15 @@ The subject area in brackets (e.g. "Waffenrecht") is parsed but not sent. A row 
 
 `TRACK_DELIVERED = True`: with `--state-dir` set, rows whose PDF URL OLDP already has (from `delivered_sn-ovg.json`, see [politeness](../../politeness.md)) are skipped before download. Without it each run downloads the ~100 PDFs of the window again. The portal answers bursts with 403: in the 2026-12-03 backfill, 183 of 584 PDFs failed at the default 0.2 s delay and loaded fine minutes later. A 403 counts as transient, so the PDF is retried on the next run.
 
+## Coverage count
+
+`count_cases()` sends one `answers.php` search for the range and counts the
+result rows. Rows without a PDF count too, although `get_cases()` skips them.
+The page's "Es wurden N Einträge gefunden!" matches the row count. An open
+range side is sent as an empty field. OLDP side: `{"slugs": ["ovgsn"]}`.
+Live check 2026-12: 2024 source 315 vs. OLDP 0, because OLDP has no OVG
+decisions dated 2024.
+
 ## Usage
 
 ```bash

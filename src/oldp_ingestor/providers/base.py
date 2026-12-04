@@ -95,6 +95,66 @@ class CaseProvider(Provider):
     TRACK_DELIVERED: bool = False
     delivered: DeliveredSet | NullDeliveredSet = NullDeliveredSet()
 
+    #: OLDP courts this provider feeds, used by ``oldp-ingestor coverage`` to
+    #: count the matching OLDP cases. Same spec as
+    #: :attr:`~oldp_ingestor.providers.lookup.LookupCapability.court_filter`
+    #: (``court_types`` / ``state_ids`` / ``slugs``, OR-combined). Empty means
+    #: "fall back to ``LOOKUP_CAPABILITY.court_filter``" — see
+    #: :meth:`coverage_court_filter`.
+    COVERAGE_COURT_FILTER: dict = {}
+
+    #: Short caveat on what :meth:`count_cases` counts, shown next to the
+    #: coverage numbers (e.g. "juris hit count; includes non-decisions").
+    COVERAGE_NOTE: str = ""
+
+    @classmethod
+    def coverage_court_filter(cls) -> dict:
+        """OLDP court filter for coverage; falls back to the lookup filter."""
+        if cls.COVERAGE_COURT_FILTER:
+            return cls.COVERAGE_COURT_FILTER
+        cap = getattr(cls, "LOOKUP_CAPABILITY", None)
+        return dict(cap.court_filter) if cap is not None else {}
+
+    @classmethod
+    def coverage_court_filter_for(cls, court: str) -> dict | None:
+        """OLDP court filter for the provider's own ``court`` value *court*.
+
+        Used by ``oldp-ingestor coverage --court``. A provider returns a
+        filter only if its :meth:`count_cases` honours ``self.court`` and it
+        knows which OLDP court(s) that value means. ``None`` (the default)
+        means "cannot count per court": the CLI reports that instead of
+        comparing a whole-source count with a single OLDP court.
+        """
+        return None
+
+    @classmethod
+    def supports_count(cls) -> bool:
+        """Whether the provider overrides :meth:`count_cases`."""
+        return cls.count_cases is not CaseProvider.count_cases
+
+    def count_cases(self, date_from: str | None, date_to: str | None) -> int:
+        """Number of decisions the upstream source holds in a date range.
+
+        Used by ``oldp-ingestor coverage`` to compare source totals with
+        OLDP without re-scraping. Implementations must stay cheap: read a
+        hit counter, an API total or (at worst) the listing pages — never
+        the decision documents themselves. The provider's own filters
+        (e.g. ``court``) apply as for :meth:`iter_cases`.
+
+        Args:
+            date_from: Inclusive start date ``YYYY-MM-DD`` or ``None``.
+            date_to: Inclusive end date ``YYYY-MM-DD`` or ``None``.
+
+        Returns:
+            The number of decisions the source lists for the range.
+
+        Raises:
+            NotImplementedError: The source offers no affordable count.
+            Exception: Upstream failures propagate; the CLI reports them
+                per date bucket.
+        """
+        raise NotImplementedError
+
     def _is_within_date_range(self, date_str: str) -> bool:
         """Check if *date_str* (YYYY-MM-DD) falls within the configured range.
 

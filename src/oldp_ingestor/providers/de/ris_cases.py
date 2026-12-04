@@ -15,6 +15,7 @@ API docs: https://docs.rechtsinformationen.bund.de/
 
 import logging
 import re
+from datetime import date, timedelta
 
 import requests
 
@@ -53,6 +54,14 @@ def _has_text_beyond_title(body: str) -> bool:
 # single list serves the upstream query and the OLDP-side coverage
 # declaration used by the lookup mixin.
 _RIS_COURT_TYPES = ("BGH", "BFH", "BVerwG", "BAG", "BSG", "BPatG", "BVerfG")
+
+#: ``totalItems`` on the list endpoint is capped at this value (the search
+#: backend stops counting there). Counts that reach it are split by date.
+_RIS_TOTAL_CAP = 10_000
+
+#: Lower bound used when a capped count has to be split but no
+#: ``date_from`` was given (the oldest RIS decisions are from the 1950s).
+_RIS_EARLIEST_DATE = "1949-01-01"
 
 
 # Override court labels that the RIS API returns with a redundant
@@ -152,6 +161,56 @@ class RISCaseProvider(LookupMixin, RISBaseClient, CaseProvider):
         self.limit = limit
         self._court_labels: dict[str, str] | None = None
 
+    def _fetch_courts(self) -> list[dict]:
+        """``GET /v1/rechtsprechung/courts`` as a list of ``{id, label, count}``.
+
+        The endpoint returns a plain JSON list, not a hydra collection.
+        """
+        data = self._get_json(f"{CASE_LAW_PATH}/courts")
+        return data if isinstance(data, list) else data.get("member", [])
+
+    @classmethod
+    def coverage_court_filter_for(cls, court: str) -> dict | None:
+        """``--court BGH`` counts the OLDP court of that federal court type."""
+        return {"court_types": [court]} if court in _RIS_COURT_TYPES else None
+
+    def count_cases(self, date_from: str | None, date_to: str | None) -> int:
+        """Count decisions via ``totalItems`` (or the courts endpoint).
+
+        Without a date range the per-court ``count`` of
+        ``/v1/rechtsprechung/courts`` is exact. With a range, the list
+        endpoint's ``totalItems`` is used; it is capped at 10,000, so a
+        capped range is split in half until every part is below the cap.
+        """
+        if not date_from and not date_to:
+            return sum(
+                int(c.get("count") or 0)
+                for c in self._fetch_courts()
+                if not self.court or c.get("id") == self.court
+            )
+        return self._count_range(date_from, date_to)
+
+    def _count_range(self, date_from: str | None, date_to: str | None) -> int:
+        params: dict = {"size": 1, "pageIndex": 0}
+        if self.court:
+            params["court"] = self.court
+        if date_from:
+            params["dateFrom"] = date_from
+        if date_to:
+            params["dateTo"] = date_to
+        total = int(self._get_json(CASE_LAW_PATH, **params).get("totalItems") or 0)
+        if total < _RIS_TOTAL_CAP:
+            return total
+        start = date.fromisoformat(date_from or _RIS_EARLIEST_DATE)
+        end = date.fromisoformat(date_to) if date_to else date.today()
+        if end <= start:
+            # A single day with >= 10,000 decisions cannot be split further.
+            return total
+        mid = start + (end - start) // 2
+        return self._count_range(start.isoformat(), mid.isoformat()) + (
+            self._count_range((mid + timedelta(days=1)).isoformat(), end.isoformat())
+        )
+
     def _fetch_court_labels(self) -> dict[str, str]:
         """Fetch court code-to-label mapping from ``GET /v1/rechtsprechung/courts``.
 
@@ -162,10 +221,11 @@ class RISCaseProvider(LookupMixin, RISBaseClient, CaseProvider):
             Dict mapping court codes (e.g. ``"BGH"``) to full names
             (e.g. ``"Bundesgerichtshof"``).
         """
-        data = self._get_json(f"{CASE_LAW_PATH}/courts")
-        # Response is a plain list, not a hydra collection
-        courts = data if isinstance(data, list) else data.get("member", [])
-        return {c["id"]: c["label"] for c in courts if "id" in c and "label" in c}
+        return {
+            c["id"]: c["label"]
+            for c in self._fetch_courts()
+            if "id" in c and "label" in c
+        }
 
     def _resolve_court_name(self, court_code: str) -> str:
         """Resolve a court code to its full name, with lazy loading and fallback.

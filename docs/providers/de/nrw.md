@@ -91,3 +91,18 @@ The server returns only results matching the requested date range.
   tags for better structure.
 - **Content assembly**: The Tenor section is extracted separately and prepended
   to the main content body.
+
+## Coverage count
+
+`count_cases(date_from, date_to)` (used by `oldp-ingestor coverage`) submits
+the search form once with `qSize=1` and reads the hit counter
+`<div id="anzahlGefunden">Es wurden <strong>N</strong> Dokumente ... gefunden.</div>`.
+No result pages or decisions are fetched; `--court-type` (`gerichtstyp`) applies.
+
+- A date range is sent as advanced search (`advanced_search=true`, `von`/`bis`
+  as `DD.MM.YYYY`, both inclusive, decision date). NRWE ignores `von`/`bis`
+  unless **both** are set (either one alone yields no hits), so an open end is
+  filled with `01.01.1900` / `31.12.2099`. No dates at all submits the plain
+  search (all documents).
+- Verified 2026-12-03: all documents 214,406 (= 1900–2024: 203,809 +
+  2025–2099: 10,597); 2024: 6,195 (OLDP state 12: 5,617).

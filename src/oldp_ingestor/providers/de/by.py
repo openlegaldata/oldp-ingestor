@@ -32,6 +32,10 @@ _TYPE_MAP = {
     "Ent": "Entscheidung",
 }
 
+# Hit counter above the result list: "4146 Treffer in 4146 Gerichtsentscheidungen".
+_HIT_COUNT_RE = re.compile(r"([\d.]+)\s+Treffer\s+in\s+([\d.]+)\s+Gerichtsentscheidung")
+_ZERO_HITS_MARKER = "keine Übereinstimmungen gefunden"
+
 CONTENT_TAGS = [
     ("tenor", "Tenor"),
     ("tatbestand", "Tatbestand"),
@@ -73,6 +77,9 @@ class ByCaseProvider(ScraperBaseClient, CaseProvider):
 
     SOURCE = {"name": "Gesetze Bayern", "homepage": "https://www.gesetze-bayern.de"}
 
+    COVERAGE_COURT_FILTER = {"state_ids": [4]}
+    COVERAGE_NOTE = "gesetze-bayern.de hit counter (document type Rechtsprechung)"
+
     def __init__(
         self,
         date_from: str | None = None,
@@ -94,16 +101,20 @@ class ByCaseProvider(ScraperBaseClient, CaseProvider):
             return f"{parts[2]}.{parts[1]}.{parts[0]}"
         return iso_date
 
-    def _init_search_session(self) -> None:
+    def _init_search_session(self) -> requests.Response:
         """Initialize session and submit search with optional date filter.
 
         Sets the DOKTYP=rspr filter, then if dates are set, fetches the
         search form to extract the CSRF token and POSTs with date fields.
+
+        Returns:
+            The response of the last request, i.e. the first hit list page
+            (both the filter GET and the search POST redirect to it).
         """
-        self._get("/Search/Filter/DOKTYP/rspr")
+        resp = self._get("/Search/Filter/DOKTYP/rspr")
 
         if not self.date_from and not self.date_to:
-            return
+            return resp
 
         # Fetch search form to get CSRF token
         import lxml.html
@@ -119,7 +130,7 @@ class ByCaseProvider(ScraperBaseClient, CaseProvider):
             self.date_from,
             self.date_to,
         )
-        self._post(
+        return self._post(
             "/Search",
             data={
                 "SearchFields.Content": "",
@@ -134,6 +145,37 @@ class ByCaseProvider(ScraperBaseClient, CaseProvider):
                 "__RequestVerificationToken": token,
             },
         )
+
+    @staticmethod
+    def _parse_hit_count(html: str) -> int:
+        """Parse the decision total from the hit list header.
+
+        Returns 0 for the "keine Übereinstimmungen gefunden" page and raises
+        ``ValueError`` when neither the counter nor that message is present
+        (layout change or error page).
+        """
+        match = _HIT_COUNT_RE.search(html)
+        if match:
+            return int(match.group(2).replace(".", ""))
+        if _ZERO_HITS_MARKER in html:
+            return 0
+        raise ValueError("gesetze-bayern.de hit list has no hit counter")
+
+    def count_cases(self, date_from: str | None, date_to: str | None) -> int:
+        """Number of decisions gesetze-bayern.de lists for a date range.
+
+        Runs the same search as :meth:`get_cases` (two or three requests)
+        and reads the hit counter of the first result page. The search
+        lives in the server-side session, so cookies are cleared first:
+        otherwise an open-ended count would reuse the previous date search.
+        """
+        self.session.cookies.clear()
+        saved = self.date_from, self.date_to
+        self.date_from, self.date_to = date_from or "", date_to or ""
+        try:
+            return self._parse_hit_count(self._init_search_session().text)
+        finally:
+            self.date_from, self.date_to = saved
 
     def _get_ids_from_page(self, page: int) -> list[str]:
         """Fetch page and extract document IDs via regex."""

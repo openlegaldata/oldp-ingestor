@@ -63,6 +63,9 @@ class SnOvgCaseProvider(ScraperBaseClient, CaseProvider):
     # portal answers bursts with 403 (2026-12-03 backfill: 183 of 584).
     TRACK_DELIVERED = True
 
+    COVERAGE_COURT_FILTER = {"slugs": ["ovgsn"]}
+    COVERAGE_NOTE = "answers.php result rows (one search per range)"
+
     def __init__(
         self,
         date_from: str | None = None,
@@ -78,8 +81,10 @@ class SnOvgCaseProvider(ScraperBaseClient, CaseProvider):
         self.date_to = date_to or ""
         self.limit = limit
 
-    def _search(self) -> list[dict]:
-        """POST the search and parse the result list.
+    def _search(self, date_from: str, date_to: str) -> list[dict]:
+        """POST the search for a day-level date range and parse the result list.
+
+        Empty ``date_from`` / ``date_to`` leave that side of the range open.
 
         Returns one dict per listed decision with ``doc_id`` (PDF file stem),
         ``file_number``, ``type``, ``date`` (ISO), ``area``, ``abstract``
@@ -95,8 +100,8 @@ class SnOvgCaseProvider(ScraperBaseClient, CaseProvider):
             "feldgrund": "",
             "akz": "",
             "stichwort": "",
-            "datumvon": self.date_from,
-            "datumbis": self.date_to,
+            "datumvon": date_from,
+            "datumbis": date_to,
             "ecli": "",
             "entschart": "",
         }
@@ -142,6 +147,14 @@ class SnOvgCaseProvider(ScraperBaseClient, CaseProvider):
             )
         return entries
 
+    def count_cases(self, date_from: str | None, date_to: str | None) -> int:
+        """Count the decisions the portal lists for a date range.
+
+        One ``answers.php`` search; every listed row counts (also rows
+        without a PDF, which :meth:`get_cases` skips).
+        """
+        return len(self._search(date_from or "", date_to or ""))
+
     def _build_case(self, entry: dict) -> tuple[dict | None, bool]:
         """Download the PDF of one entry and build the case dict.
 
@@ -182,7 +195,7 @@ class SnOvgCaseProvider(ScraperBaseClient, CaseProvider):
 
         logger.info("Searching OVG Bautzen...")
         try:
-            entries = self._search()
+            entries = self._search(self.date_from, self.date_to)
         except (requests.RequestException, ValueError) as exc:
             self.record_source_error("Search failed: %s", exc)
             return cases
