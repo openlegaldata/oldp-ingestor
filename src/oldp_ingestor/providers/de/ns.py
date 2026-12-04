@@ -154,8 +154,14 @@ class NsCaseProvider(LookupMixin, ScraperBaseClient, CaseProvider):
             resp = self._get(NS_SEARCH_PATH, params=self._search_params(**extra))
         except requests.HTTPError as exc:
             # voris answers an empty result set with 404 ("Es wurden keine
-            # passenden Dokumente gefunden.").
-            if exc.response is not None and exc.response.status_code == 404:
+            # passenden Dokumente gefunden."). Any other 404 (outage, moved
+            # endpoint) must not read as an empty range.
+            body = exc.response.text if exc.response is not None else ""
+            if (
+                exc.response is not None
+                and exc.response.status_code == 404
+                and _NS_NO_RESULTS_MARKER in body
+            ):
                 return 0
             raise
         match = _NS_CASE_LAW_FACET_RE.search(resp.text)

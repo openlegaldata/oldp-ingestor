@@ -53,9 +53,15 @@ COURTS = {
 
 HB_PAGE_SIZE = 100
 
-# OLDP slugs of the five courts in COURTS (Bremen's AG/LG/FG/SG/ArbG are not
+# OLDP slug of each court in COURTS (Bremen's AG/LG/FG/SG/ArbG are not
 # published on these portals, so ``state_ids: [7]`` would over-match).
-HB_COVERAGE_SLUGS = ["olghb", "ovghb", "vg-bremen", "laghb", "stghhb"]
+HB_OLDP_SLUGS = {
+    "olg": "olghb",
+    "ovg": "ovghb",
+    "vg": "vg-bremen",
+    "lag": "laghb",
+    "stgh": "stghhb",
+}
 
 
 class BremenCaseProvider(ScraperBaseClient, CaseProvider):
@@ -83,8 +89,14 @@ class BremenCaseProvider(ScraperBaseClient, CaseProvider):
         "homepage": "https://www.justiz.bremen.de",
     }
 
-    COVERAGE_COURT_FILTER = {"slugs": HB_COVERAGE_SLUGS}
+    COVERAGE_COURT_FILTER = {"slugs": list(HB_OLDP_SLUGS.values())}
     COVERAGE_NOTE = "listing rows filtered by data-date (portals have no date search)"
+
+    @classmethod
+    def coverage_court_filter_for(cls, court: str) -> dict | None:
+        """``--court ovg`` (a key of COURTS) counts that court's OLDP slug."""
+        slug = HB_OLDP_SLUGS.get(court.lower())
+        return {"slugs": [slug]} if slug else None
 
     def __init__(
         self,

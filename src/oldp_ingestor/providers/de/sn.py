@@ -41,6 +41,24 @@ COURTS = {
     "Landgericht Zwickau": "1029",
 }
 
+# OLDP slug of each court in COURTS. "Amtsgericht Stollberg" has no OLDP court.
+SN_OLDP_SLUGS = {
+    "Oberlandesgericht Dresden": "olgdres",
+    "Amtsgericht Döbeln": "ag-dobeln",
+    "Amtsgericht Bautzen": "ag-bautzen",
+    "Amtsgericht Dresden": "ag-dresden",
+    "Landgericht Dresden": "lg-dresden",
+    "Amtsgericht Dippoldiswalde": "ag-dippoldiswalde",
+    "Amtsgericht Meißen": "ag-meien",
+    "Amtsgericht Pirna": "ag-pirna",
+    "Amtsgericht Riesa": "ag-riesa",
+    "Amtsgericht Leipzig": "ag-leipzig",
+    "Landgericht Leipzig": "lg-leipzig",
+    "Amtsgericht Eilenburg": "ag-eilenburg",
+    "Amtsgericht Torgau": "ag-torgau",
+    "Landgericht Zwickau": "lg-zwickau",
+}
+
 # Reverse map: value -> court name
 _COURT_BY_VALUE = {v: k for k, v in COURTS.items()}
 
@@ -71,28 +89,11 @@ class SnCaseProvider(PlaywrightBaseClient, CaseProvider):
     # 90-day window was dated 2026-09-28; the 7-day window never found any).
     LOOKBACK_DAYS = 90
 
-    # The OLDP slugs of the courts in COURTS (ESAMOSplus only covers the
-    # ordinary courts; "Amtsgericht Stollberg" has no OLDP court). Explicit
-    # slugs, because ``state_ids: [15]`` would also match the OVG and VerfGH
-    # (sn-ovg / sn-verfgh) and the Saxon specialised courts.
-    COVERAGE_COURT_FILTER = {
-        "slugs": [
-            "olgdres",
-            "lg-dresden",
-            "lg-leipzig",
-            "lg-zwickau",
-            "ag-bautzen",
-            "ag-dippoldiswalde",
-            "ag-dobeln",
-            "ag-dresden",
-            "ag-eilenburg",
-            "ag-leipzig",
-            "ag-meien",
-            "ag-pirna",
-            "ag-riesa",
-            "ag-torgau",
-        ]
-    }
+    # OLDP slugs of the courts in SN_OLDP_SLUGS (ESAMOSplus only covers the
+    # ordinary courts). Explicit slugs, because ``state_ids: [15]`` would
+    # also match the OVG and VerfGH (sn-ovg / sn-verfgh) and the Saxon
+    # specialised courts.
+    COVERAGE_COURT_FILTER = {"slugs": sorted(set(SN_OLDP_SLUGS.values()))}
     COVERAGE_NOTE = "search result rows, paged through (~6 per page)"
 
     SOURCE = {
@@ -223,6 +224,12 @@ class SnCaseProvider(PlaywrightBaseClient, CaseProvider):
 
         return rows
 
+    @classmethod
+    def coverage_court_filter_for(cls, court: str) -> dict | None:
+        """``--court "Landgericht Dresden"`` (a key of COURTS) counts its slug."""
+        slug = SN_OLDP_SLUGS.get(court)
+        return {"slugs": [slug]} if slug else None
+
     def _iter_result_pages(
         self, page, date_from: str | None, date_to: str | None
     ) -> Iterator[list[dict]]:
@@ -284,13 +291,21 @@ class SnCaseProvider(PlaywrightBaseClient, CaseProvider):
 
         The result list has no hit counter, so every result page (about six
         rows each) is loaded; no PDFs are downloaded.
+
+        Only rows dated inside the range count. When a search renders no
+        result table, the page still shows its "latest decisions" table
+        (``DV16_Table``); counting those rows would turn an empty range into
+        a non-zero count.
         """
         self._ensure_browser()
         page = self._context.new_page()
         try:
             return sum(
-                len(entries)
+                1
                 for entries in self._iter_result_pages(page, date_from, date_to)
+                for entry in entries
+                if (not date_from or entry.get("date", "") >= date_from)
+                and (not date_to or entry.get("date", "") <= date_to)
             )
         finally:
             page.close()

@@ -36,9 +36,10 @@ def add_parser(subparsers) -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--court",
-        help="Restrict to court code(s), comma-separated (e.g. BGH,BAG); "
-        "one report per court. Only for providers with a court filter "
-        "(ris, rii, hb, sn, juris-*)",
+        help="Restrict to court(s), comma-separated; one report per court. "
+        "Values are the provider's own --court values: ris (BGH,BAG), "
+        "hb (olg,ovg,vg,lag,stgh), sn (court name, e.g. 'Landgericht "
+        "Dresden'). Other providers cannot count per court",
     )
     parser.add_argument(
         "--date-from",

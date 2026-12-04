@@ -217,6 +217,13 @@ def test_ns_count_404_means_zero(monkeypatch):
     assert provider.count_cases("1800-01-01", "1800-01-31") == 0
 
 
+def test_ns_count_other_404_raises(monkeypatch):
+    """A 404 without the no-results text is an outage, not an empty range."""
+    provider, _ = _ns(monkeypatch, lambda m, u, k: FakeResp("Not Found", 404))
+    with pytest.raises(requests.HTTPError):
+        provider.count_cases("1800-01-01", "1800-01-31")
+
+
 def test_ns_count_empty_page_means_zero(monkeypatch):
     provider, _ = _ns(monkeypatch, lambda m, u, k: FakeResp(_NS_EMPTY))
     assert provider.count_cases("1800-01-01", "1800-01-31") == 0

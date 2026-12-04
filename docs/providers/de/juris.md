@@ -211,6 +211,15 @@ Then it reads the portal's hit counter `#searchhits` ("1.165 Treffer")
 without paging through the results. An empty window ("keine Treffer")
 counts as 0. Transient failures are retried `SEARCH_ATTEMPTS` times on a
 fresh page and then raised. A missing counter raises `RuntimeError`.
+Each count waits `--request-delay` before its search, so several date
+buckets do not hit the portal back to back.
+
+The portal search has no court filter, so `coverage --court` is refused
+for juris-* rather than comparing the whole portal with one OLDP court.
+
+Live check 2026-12-04 from the prod host (all ten portals, 2023 to 2026,
+one search per call): no errors, and the juris-hh 2026-10 counter (24)
+matched the IDs on the listing pages exactly.
 
 Caveat: the counter covers every document in the decision category,
 including decisions whose court OLDP cannot resolve. Those are dropped at

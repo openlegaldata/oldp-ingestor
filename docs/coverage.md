@@ -26,8 +26,9 @@ oldp-ingestor coverage --provider ris
 oldp-ingestor coverage --provider ris --provider rii \
     --date-from 2010-01-01 --date-to 2025-12-31 --json
 
-# Per court, per month (providers with a court filter: ris, rii, hb, sn, juris-*)
+# Per court, per month (ris, hb and sn only, see "Per-court counts")
 oldp-ingestor coverage --provider ris --court BGH,BAG --group-by month
+oldp-ingestor coverage --provider hb --court ovg,vg
 
 # Everything (Playwright providers included; takes a while)
 oldp-ingestor coverage --provider all --group-by none
@@ -44,6 +45,22 @@ default 0.5s), `--proxy` (global option, provider requests only).
 
 Exit codes: `0` all counts obtained, `1` at least one count failed.
 Providers that cannot count are listed with a note and do not fail the run.
+
+### Per-court counts
+
+`--court` takes the provider's own `--court` values, and the provider maps
+each one to OLDP courts (`CaseProvider.coverage_court_filter_for()`):
+
+| Provider | Values | OLDP side |
+|---|---|---|
+| `ris` | federal court codes (`BGH`, `BAG`, ...) | `court_types` |
+| `hb` | `olg`, `ovg`, `vg`, `lag`, `stgh` | that court's slug |
+| `sn` | ESAMOSplus court names (`"Landgericht Dresden"`) | that court's slug; "Amtsgericht Stollberg" has no OLDP court |
+
+The other providers report "provider cannot count per court": their
+source count would cover more than the one OLDP court (the juris portals
+and the rii date search have no court filter; nrw filters by court type,
+not court).
 
 ### Sample output
 
@@ -73,13 +90,17 @@ ris            total                    13,542     7,862    58%
   from listing pages. A ratio slightly above 100% is normal: OLDP may hold
   the same decision from a second source, or the source may have removed it.
 - **Date field.** Both sides count by decision date.
+- **Public cases only.** The OLDP column comes from the anonymous cases API,
+  which lists accepted cases only. Cases created through the API wait in
+  review as `pending`, so a freshly ingested backlog counts as missing
+  until it is accepted. The table ends with a line saying so.
 
 ## How each source is counted
 
 | Provider | Method |
 |---|---|
 | `ris` | No range: per-court `count` of `/v1/rechtsprechung/courts`. Range: `totalItems` of `/v1/rechtsprechung?size=1&dateFrom&dateTo[&court]`. `totalItems` is capped at 10,000, so capped ranges are split in half until each part is below the cap. |
-| `juris-*` | Playwright: the same extended date search as ingestion, restricted to the decision category, then the `#searchhits` counter ("1.165 Treffer") is read. No paging. Retries like the listing search. |
+| `juris-*` | Playwright: the same extended date search as ingestion, restricted to the decision category, then the `#searchhits` counter ("1.165 Treffer") is read. No paging. Waits `--request-delay` before each search and retries like the listing search. |
 | others | See the "Coverage count" section in each provider's doc under [providers/de/](providers/de/). |
 
 `oldp-ingestor providers` lists `count: true/false` per case provider.
@@ -103,6 +124,9 @@ Rules:
 - Stay cheap: read a counter or total. Count listing entries only as a
   last resort, and never fetch decision documents.
 - Honour the provider's own filters (e.g. `self.court`) as `iter_cases` does.
+- Support `--court` only if the count honours `self.court`: override
+  `coverage_court_filter_for(court)` to return the matching OLDP filter.
+  The default (`None`) makes the CLI refuse a per-court count.
 - Let upstream failures raise. The CLI records them per bucket.
 - Reuse the provider's search helpers rather than duplicating request code.
 
@@ -111,5 +135,6 @@ Rules:
 - `src/oldp_ingestor/coverage.py`: date buckets, OLDP counting
   (`OldpCaseCounter`), `measure()`, table formatting.
 - `src/oldp_ingestor/cli_coverage.py`: the `coverage` subcommand.
-- `CaseProvider.count_cases` / `COVERAGE_COURT_FILTER` / `COVERAGE_NOTE`
-  in `src/oldp_ingestor/providers/base.py`.
+- `CaseProvider.count_cases` / `COVERAGE_COURT_FILTER` /
+  `coverage_court_filter_for` / `COVERAGE_NOTE` in
+  `src/oldp_ingestor/providers/base.py`.

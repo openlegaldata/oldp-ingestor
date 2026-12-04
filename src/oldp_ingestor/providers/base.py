@@ -116,6 +116,18 @@ class CaseProvider(Provider):
         return dict(cap.court_filter) if cap is not None else {}
 
     @classmethod
+    def coverage_court_filter_for(cls, court: str) -> dict | None:
+        """OLDP court filter for the provider's own ``court`` value *court*.
+
+        Used by ``oldp-ingestor coverage --court``. A provider returns a
+        filter only if its :meth:`count_cases` honours ``self.court`` and it
+        knows which OLDP court(s) that value means. ``None`` (the default)
+        means "cannot count per court": the CLI reports that instead of
+        comparing a whole-source count with a single OLDP court.
+        """
+        return None
+
+    @classmethod
     def supports_count(cls) -> bool:
         """Whether the provider overrides :meth:`count_cases`."""
         return cls.count_cases is not CaseProvider.count_cases

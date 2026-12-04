@@ -96,9 +96,14 @@ bash dev-deployment/ingest.sh cases sn
 `_iter_result_pages()`) and pages through the results with "Vorwärts", counting
 rows without downloading PDFs. There is no hit counter. A page holds about 6
 rows, so a year of OLG Dresden decisions (168 in 2024) takes about 28 page loads.
-The browser is closed after each call.
+The browser is closed after each call. Only rows dated inside the range
+count: a search without results leaves the "latest decisions" table
+(`DV16_Table`) on the page, and its rows must not be counted.
 
-OLDP side: an explicit slug list of the ESAMOSplus courts (`olgdres`, the LGs
+`--court` takes the ESAMOSplus court name (a key of `COURTS`) and counts
+that court's OLDP slug (`SN_OLDP_SLUGS`).
+
+OLDP side: an explicit slug list of the ESAMOSplus courts (`SN_OLDP_SLUGS`: `olgdres`, the LGs
 Dresden/Leipzig/Zwickau and the 10 AGs; AG Stollberg has no OLDP court).
 `state_ids: [15]` would also match the OVG and VerfGH (counted by `sn-ovg` /
 `sn-verfgh`) and the Saxon specialised courts. Live check 2026-12: 2024 source

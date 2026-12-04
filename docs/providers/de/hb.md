@@ -86,9 +86,10 @@ rows whose `data-date` falls in the range. The portals offer neither a date
 search nor a per-range hit counter. The dates are cached per provider instance,
 so counting several date buckets walks each listing only once.
 
-OLDP side: `COVERAGE_COURT_FILTER = {"slugs": ["olghb", "ovghb", "vg-bremen",
-"laghb", "stghhb"]}`, which covers the five portal courts only. `state_ids: [7]`
+OLDP side: the slugs in `HB_OLDP_SLUGS` (`olghb`, `ovghb`, `vg-bremen`,
+`laghb`, `stghhb`), which cover the five portal courts only. `state_ids: [7]`
 would also match Bremen's AG/LG/FG/SG/ArbG, which these portals do not publish.
+`--court ovg` (a key of `COURTS`) counts that one portal and its slug.
 
 ## Usage
 

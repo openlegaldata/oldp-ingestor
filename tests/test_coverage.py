@@ -117,10 +117,7 @@ def test_scope_states_types_slugs_and_court():
     assert counter.scope({"state_ids": [15], "slugs": ["ovg-sn", "bgh"]}) == (
         coverage.OldpScope([15], [1])
     )
-    assert counter.scope({"court_types": ["BGH", "BAG"]}, court="BAG") == (
-        coverage.OldpScope([], [2])
-    )
-    assert counter.scope({"court_types": ["BGH"]}, court="XYZ").empty
+    assert counter.scope({"court_types": ["XYZ"]}).empty
 
 
 def test_count_sums_queries_with_dates():
@@ -206,7 +203,23 @@ def test_measure_unsupported_and_unscoped():
         [("2024-01-01", "2024-12-31")],
         court="BGH",
     )
-    assert "court filter" in rep.error
+    assert "cannot count per court" in rep.error
+
+    class PerCourt(CountingProvider):
+        @classmethod
+        def coverage_court_filter_for(cls, court):
+            return {"court_types": [court]}
+
+    client = FakeOldpClient({("court", 2): 9})
+    rep = coverage.measure(
+        "x",
+        PerCourt({"2024": 10}),
+        coverage.OldpCaseCounter(client),
+        [("2024-01-01", "2024-12-31")],
+        court="BAG",
+    )
+    assert (rep.rows[0].source, rep.rows[0].oldp) == (10, 9)
+    assert [c[1].get("court") for c in client.calls if c[0] == "/api/cases/"] == [2]
 
     class Empty(CountingProvider):
         COVERAGE_COURT_FILTER = {"slugs": ["nope"]}
@@ -221,6 +234,32 @@ def test_coverage_court_filter_falls_back_to_lookup():
     }
     assert juris.HhCaseProvider.coverage_court_filter() == {"state_ids": [8]}
     assert CaseProvider.coverage_court_filter() == {}
+
+
+def test_coverage_court_filter_for_per_provider():
+    """--court maps the provider's own court value to OLDP courts."""
+    from oldp_ingestor.providers.de.hb import BremenCaseProvider
+    from oldp_ingestor.providers.de.rii import RiiCaseProvider
+    from oldp_ingestor.providers.de.sn import COURTS, SnCaseProvider
+
+    assert RISCaseProvider.coverage_court_filter_for("BAG") == {"court_types": ["BAG"]}
+    assert RISCaseProvider.coverage_court_filter_for("OLG") is None
+    assert BremenCaseProvider.coverage_court_filter_for("OVG") == {"slugs": ["ovghb"]}
+    assert BremenCaseProvider.coverage_court_filter_for("ag") is None
+    assert SnCaseProvider.coverage_court_filter_for("Landgericht Dresden") == {
+        "slugs": ["lg-dresden"]
+    }
+    # No OLDP court for it, and every other COURTS key is mapped.
+    assert SnCaseProvider.coverage_court_filter_for("Amtsgericht Stollberg") is None
+    assert all(
+        SnCaseProvider.coverage_court_filter_for(name)
+        for name in COURTS
+        if name != "Amtsgericht Stollberg"
+    )
+    # The search has no court filter / no per-court count.
+    assert juris.HhCaseProvider.coverage_court_filter_for("OVG") is None
+    assert RiiCaseProvider.coverage_court_filter_for("bgh") is None
+    assert CaseProvider.coverage_court_filter_for("BGH") is None
     assert RISCaseProvider.supports_count()
     assert not CaseProvider.supports_count()
 
@@ -318,8 +357,8 @@ class FakeContext:
         return self.pages.pop(0)
 
 
-def _juris(monkeypatch, pages, opener=None):
-    p = juris.HhCaseProvider(date_from="2020-01-01")
+def _juris(monkeypatch, pages, opener=None, request_delay=0):
+    p = juris.HhCaseProvider(date_from="2020-01-01", request_delay=request_delay)
     p._context = FakeContext(pages)
     monkeypatch.setattr(p, "_ensure_browser", lambda: None)
     seen = []
@@ -338,6 +377,19 @@ def test_juris_count_reads_hit_counter(monkeypatch):
     assert seen == [("2024-01-01", "2024-12-31", p.BASE_URL + "/search")]
     assert page.closed
     assert (p.date_from, p.date_to) == ("2020-01-01", None)  # restored
+
+
+def test_juris_count_waits_request_delay_before_each_search(monkeypatch):
+    import time
+
+    sleeps = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+    p, seen = _juris(
+        monkeypatch, [FakePage("3 Treffer"), FakePage("4 Treffer")], request_delay=2
+    )
+    assert p.count_cases("2024-01-01", "2024-06-30") == 3
+    assert p.count_cases("2024-07-01", "2024-12-31") == 4
+    assert sleeps == [2, 2] and len(seen) == 2
 
 
 def test_juris_count_no_hits_and_missing_counter(monkeypatch):
@@ -423,7 +475,10 @@ def test_cli_coverage_table_courts_and_exit_code(monkeypatch, capsys):
 
     class Ris(CountingProvider):
         COVERAGE_COURT_FILTER = {"court_types": ["BGH", "BAG"]}
-        court = "BGH"
+
+        @classmethod
+        def coverage_court_filter_for(cls, court):
+            return {"court_types": [court]}
 
     code, made = _run_cli(
         monkeypatch,

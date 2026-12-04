@@ -169,6 +169,11 @@ class RISCaseProvider(LookupMixin, RISBaseClient, CaseProvider):
         data = self._get_json(f"{CASE_LAW_PATH}/courts")
         return data if isinstance(data, list) else data.get("member", [])
 
+    @classmethod
+    def coverage_court_filter_for(cls, court: str) -> dict | None:
+        """``--court BGH`` counts the OLDP court of that federal court type."""
+        return {"court_types": [court]} if court in _RIS_COURT_TYPES else None
+
     def count_cases(self, date_from: str | None, date_to: str | None) -> int:
         """Count decisions via ``totalItems`` (or the courts endpoint).
 

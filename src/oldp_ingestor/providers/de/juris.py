@@ -400,15 +400,23 @@ class JurisCaseProvider(LookupMixin, PlaywrightBaseClient, CaseProvider):
         (restricted to :attr:`DECISION_CATEGORY`) and returns the number
         in ``#searchhits`` ("165 Treffer") without paging through results.
         Transient failures are retried like the listing search and then
-        propagate.
+        propagate. Like the listing, it waits ``request_delay`` before the
+        search, so consecutive buckets do not hit the portal back to back.
+
+        The portal search has no court filter, so there is no per-court
+        count (:meth:`coverage_court_filter_for` stays ``None``).
 
         Raises:
             RuntimeError: The results rendered but the hit counter could not
                 be read (portal layout changed).
         """
+        import time
+
         saved = (self.date_from, self.date_to)
         self.date_from, self.date_to = date_from, date_to
         self._ensure_browser()
+        if self.request_delay > 0:
+            time.sleep(self.request_delay)
         search_url = f"{self.BASE_URL}{self.SEARCH_PATH}"
         try:
             page = self._open_search_page(search_url)

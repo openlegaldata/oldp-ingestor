@@ -101,7 +101,9 @@ Date parameter quirks (verified 2026-12-03 against the date-sorted listing):
 - `date=S` is an inclusive start, but `end_date_range=E` also includes
   decisions dated E+1. The provider therefore sends `end_date_range=to-1`.
 - `end_date_range <= date` answers 404, as does an empty result
-  ("Es wurden keine passenden Dokumente gefunden."); 404 is read as 0.
+  ("Es wurden keine passenden Dokumente gefunden."). A 404 is read as 0 only
+  when its body carries that message; any other 404 raises, so an outage
+  is not mistaken for an empty range.
   Ranges of one or two days are computed as the difference of two cumulative
   counts (`date=1900-01-01`, `end_date_range=day-1`).
 - Open ends use `1900-01-01` / `2099-12-31`; no dates sends no date parameters.

@@ -10,7 +10,8 @@ shows ingestion gaps (outages, missing years, broken providers).
 
 The OLDP side is counted with the public, read-only cases API
 (``/api/cases/?court__state=…`` or ``?court=…`` plus
-``date_after``/``date_before``), so no token is needed.
+``date_after``/``date_before``), so no token is needed. That API lists
+accepted cases only: cases still pending review count as missing.
 """
 
 from __future__ import annotations
@@ -25,6 +26,12 @@ from oldp_ingestor.providers.lookup import LookupCapability, filter_courts
 logger = logging.getLogger(__name__)
 
 GROUP_BY_CHOICES = ("year", "month", "none")
+
+#: The anonymous cases API lists accepted cases only. Cases created through
+#: the API wait in review as ``pending`` and count as missing until accepted.
+OLDP_SCOPE_NOTE = (
+    "OLDP column: public (accepted) cases only; cases pending review count as missing"
+)
 
 
 def date_buckets(date_from: str, date_to: str, group_by: str) -> list[tuple[str, str]]:
@@ -107,29 +114,18 @@ class OldpCaseCounter:
             self._courts = courts
         return self._courts
 
-    def matching_courts(
-        self, court_filter: dict, court: str | None = None
-    ) -> list[dict]:
-        """Courts matching *court_filter*, optionally narrowed to a court code."""
+    def matching_courts(self, court_filter: dict) -> list[dict]:
+        """Courts matching *court_filter* (``state_ids``/``court_types``/``slugs``)."""
         cap = LookupCapability(keys=(), court_filter=court_filter)
-        matched = filter_courts(self.courts(), cap)
-        if court:
-            matched = [
-                c for c in matched if court in (c.get("code"), c.get("court_type"))
-            ]
-        return matched
+        return filter_courts(self.courts(), cap)
 
-    def scope(self, court_filter: dict, court: str | None = None) -> OldpScope:
+    def scope(self, court_filter: dict) -> OldpScope:
         """Resolve a provider court filter into state and court queries.
 
         Whole states are counted with one ``court__state`` query; courts
-        matched by ``court_types``/``slugs`` outside those states (or every
-        court when *court* narrows the scope) are counted one by one.
+        matched by ``court_types``/``slugs`` outside those states are
+        counted one by one.
         """
-        if court:
-            return OldpScope(
-                court_ids=[c["id"] for c in self.matching_courts(court_filter, court)]
-            )
         state_ids = list(court_filter.get("state_ids", []))
         rest = {k: v for k, v in court_filter.items() if k != "state_ids"}
         court_ids = []
@@ -275,15 +271,18 @@ def measure(
         result.error = "provider does not support counting"
         result.supported = False
         return result
-    if court and getattr(provider, "court", None) != court:
-        result.error = "provider does not support a court filter"
-        return result
-    court_filter = provider.coverage_court_filter()
+    if court:
+        court_filter = provider.coverage_court_filter_for(court)
+        if court_filter is None:
+            result.error = f"provider cannot count per court ({court!r})"
+            return result
+    else:
+        court_filter = provider.coverage_court_filter()
     if not court_filter:
         result.error = "provider declares no OLDP court filter"
         return result
     try:
-        scope = counter.scope(court_filter, court)
+        scope = counter.scope(court_filter)
     except Exception as exc:  # noqa: BLE001 — reported in the payload
         result.error = f"OLDP courts: {type(exc).__name__}: {exc}"
         return result
@@ -326,23 +325,32 @@ def _fmt_ratio(row: CoverageRow) -> str:
     return "-" if row.ratio is None else f"{row.ratio:.0%}"
 
 
+def _label(rep: ProviderCoverage) -> str:
+    return rep.provider + (f":{rep.court}" if rep.court else "")
+
+
 def format_table(reports: list[ProviderCoverage]) -> str:
     """Human-readable table: one block per provider, one line per bucket."""
+    # Wide enough for "sn:Oberlandesgericht Dresden" and the like.
+    w = max([14, *(len(_label(rep)) for rep in reports)])
     lines = []
-    header = f"{'Provider':<14} {'From':<10} {'To':<10} {'Source':>9} {'OLDP':>9} {'Cov.':>6}  Notes"
+    header = (
+        f"{'Provider':<{w}} {'From':<10} {'To':<10} {'Source':>9} {'OLDP':>9} "
+        f"{'Cov.':>6}  Notes"
+    )
     lines.append(header)
     lines.append("-" * len(header))
     for rep in reports:
-        label = rep.provider + (f":{rep.court}" if rep.court else "")
+        label = _label(rep)
         if rep.error:
             lines.append(
-                f"{label:<14} {'':<10} {'':<10} {'':>9} {'':>9} {'':>6}  {rep.error}"
+                f"{label:<{w}} {'':<10} {'':<10} {'':>9} {'':>9} {'':>6}  {rep.error}"
             )
             continue
         for row in [*rep.rows, rep.totals()] if len(rep.rows) > 1 else rep.rows:
             is_total = row not in rep.rows
             lines.append(
-                f"{label:<14} {('total' if is_total else row.date_from):<10} "
+                f"{label:<{w}} {('total' if is_total else row.date_from):<10} "
                 f"{('' if is_total else row.date_to):<10} "
                 f"{_fmt_int(row.source):>9} {_fmt_int(row.oldp):>9} "
                 f"{_fmt_ratio(row):>6}  {row.error}".rstrip()
@@ -353,6 +361,7 @@ def format_table(reports: list[ProviderCoverage]) -> str:
         if rep.shared_with:
             notes.append("OLDP count shared with " + ", ".join(rep.shared_with))
         for note in notes:
-            lines.append(f"{'':<14} note: {note}")
+            lines.append(f"{'':<{w}} note: {note}")
         lines.append("")
+    lines.append(OLDP_SCOPE_NOTE)
     return "\n".join(lines).rstrip() + "\n"

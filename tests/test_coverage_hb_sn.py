@@ -294,6 +294,15 @@ def test_sn_count_cases_open_range_and_empty(monkeypatch):
     assert fake_page.filled == {}
 
 
+def test_sn_count_cases_ignores_rows_outside_range(monkeypatch):
+    """An empty search leaves the "latest decisions" table on the page."""
+    fake_page = FakeSnPage([_sn_table(["02.12.2026", "01.12.2026"])])
+    provider, _closed = _sn_provider(monkeypatch, fake_page)
+
+    assert provider.count_cases("1995-01-01", "1995-01-31") == 0
+    assert provider.count_cases("2026-12-02", None) == 1
+
+
 def test_sn_count_cases_propagates_errors(monkeypatch):
     class BrokenPage(FakeSnPage):
         def goto(self, url, timeout=30000):
