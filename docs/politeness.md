@@ -149,8 +149,9 @@ again next run. A provider opts in with `TRACK_DELIVERED = True` and checks
 (`OLDP_STATE_DIR`) as the `FailureTracker`, which writes
 `<state-dir>/delivered_<provider>.json`. Without a state dir it is a no-op.
 
-Wired in: `sn-ovg`. Deleting the file makes the next run fetch the whole
-window once and record it again.
+Wired in: `sn-ovg` (one PDF per decision) and `juris-*` (one Playwright
+page load per decision). Deleting the file makes the next run fetch the
+whole window once and record it again.
 
 ## Cron operation
 

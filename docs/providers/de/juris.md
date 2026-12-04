@@ -154,9 +154,22 @@ Decisions per decision month across all 10 portals, counted on 2026-11-29:
 A 7-day `--date-from` window therefore caught only a small fraction (prod
 had ingested 250 juris cases in total from May to November 2026).
 `LOOKBACK_DAYS = 90` makes `scripts/ingest.sh` search the last 90 days on
-every run. Decisions already in OLDP are fetched again and skipped with
-409. Fetching costs about 2 s per decision (juris-mv, 13 decisions: 32 s),
-so the busiest portals take about 5 minutes per weekly run.
+every run. Fetching costs about 2 s per decision (juris-mv, 13 decisions:
+32 s), so without the skip below the busiest portals take about 5 minutes
+per weekly run, nearly all of it on decisions OLDP already has (409).
+
+`TRACK_DELIVERED = True`: with `--state-dir` set, the provider skips listed
+decisions whose document URL (`/document/<id>`, the case's `source_url`) is
+in `delivered_juris-<x>.json` before loading the page (see
+[politeness](../../politeness.md)). The first run of a portal still loads
+the whole window and records it, and later runs load only new decisions.
+The same applies to a backfill: once a range has been run, running it
+again costs only the listing pages.
+
+If a run fails completely (the 2026-12-03 runs of sh, bw, sl, he and th
+all timed out in `Page.goto`, while the portals answered normally from the
+same host later that day), nothing is lost: the next run searches the same
+90-day window again.
 
 ### Search retries and source errors
 
