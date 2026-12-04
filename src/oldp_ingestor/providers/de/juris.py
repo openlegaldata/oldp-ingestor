@@ -138,6 +138,11 @@ class JurisCaseProvider(LookupMixin, PlaywrightBaseClient, CaseProvider):
     # Sep 367, Oct 281, Nov 1-15 64. Prod had ingested 250 juris cases in
     # total since 2026-05.
     LOOKBACK_DAYS = 90
+    # Each listed decision costs a Playwright page load, and a 90-day window
+    # lists 150-400 decisions per portal, nearly all of them already in OLDP
+    # after the first run. With --state-dir, decisions whose document URL
+    # OLDP already has (delivered_juris-<x>.json) are skipped before loading.
+    TRACK_DELIVERED = True
     # Timeout for SPA rendering (ms). 15s was too tight: prod 2026-05-28..06-04
     # saw juris-he/mv/rlp/sa/th repeatedly time out on the post-submit
     # ``wait_for_selector`` while the portal API was still returning the
@@ -689,6 +694,7 @@ class JurisCaseProvider(LookupMixin, PlaywrightBaseClient, CaseProvider):
         """
         self._search_submitted = False
         yielded = 0
+        known = 0
 
         try:
             if self.date_from or self.date_to:
@@ -717,6 +723,9 @@ class JurisCaseProvider(LookupMixin, PlaywrightBaseClient, CaseProvider):
                         break
 
                 for doc_id in ids:
+                    if self._case_detail_url(doc_id) in self.delivered:
+                        known += 1
+                        continue
                     try:
                         case = self._get_case(doc_id)
                     except Exception as exc:
@@ -734,6 +743,8 @@ class JurisCaseProvider(LookupMixin, PlaywrightBaseClient, CaseProvider):
                     if self.limit and yielded >= self.limit:
                         return
         finally:
+            if known:
+                logger.info("Skipped %d document(s) already in OLDP", known)
             self.close()
 
     def get_cases(self) -> list[dict]:

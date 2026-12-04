@@ -6838,6 +6838,43 @@ def test_juris_get_cases_date_branch_page1(monkeypatch):
     assert cases[0]["date"] == "2025-06-15"
 
 
+def test_juris_skips_delivered_documents(monkeypatch):
+    """Documents whose URL OLDP already has are not loaded again."""
+    from oldp_ingestor.providers.de.juris import BbBeCaseProvider
+
+    assert BbBeCaseProvider.TRACK_DELIVERED is True
+    detail_html = """<html><body><table>
+        <tr><td class="TD30"><strong>Gericht:</strong></td>
+        <td class="TD70">AG Berlin</td></tr>
+        <tr><td class="TD30"><strong>Entscheidungsdatum:</strong></td>
+        <td class="TD70">15.06.2025</td></tr>
+        <tr><td class="TD30"><strong>Aktenzeichen:</strong></td>
+        <td class="TD70">1 C 1/25</td></tr>
+    </table>
+    <div class="docLayoutText"><p>This is the decision content.</p></div>
+    </body></html>"""
+    loaded = []
+
+    def mock_date_search(self):
+        yield ["JDOC001", "JDOC002"], ["2025-06-15", "2025-06-15"]
+
+    def mock_get_page_html(self, url, wait_selector=None, timeout=30000):
+        loaded.append(url)
+        return detail_html
+
+    monkeypatch.setattr(BbBeCaseProvider, "_submit_search_with_dates", mock_date_search)
+    monkeypatch.setattr(BbBeCaseProvider, "_get_page_html", mock_get_page_html)
+    monkeypatch.setattr(BbBeCaseProvider, "close", lambda self: None)
+
+    provider = BbBeCaseProvider(date_from="2025-01-01", request_delay=0)
+    known = provider._case_detail_url("JDOC001")
+    provider.delivered = {known}  # any container works
+
+    cases = provider.get_cases()
+    assert loaded == [provider._case_detail_url("JDOC002")]
+    assert [c["source_url"] for c in cases] == [loaded[0]]
+
+
 def test_juris_get_cases_date_branch_submit_error(monkeypatch):
     """get_cases raises when _submit_search_with_dates fails (no silent fallback)."""
     from oldp_ingestor.providers.de.juris import BbBeCaseProvider
