@@ -890,6 +890,56 @@ def test_cmd_cases_delivered_needs_opt_in(monkeypatch, tmp_path):
     assert not _delivered_run(monkeypatch, tmp_path, track=False).exists()
 
 
+def test_cmd_cases_reports_provider_skips(monkeypatch, tmp_path):
+    """Documents the provider skips itself (already in OLDP, failing for good)
+    land in skipped_known / skipped_failing, not in skipped (409s, which
+    ingest.sh compares with --limit)."""
+    from oldp_ingestor.cli import cmd_cases
+    from oldp_ingestor.providers.dummy.dummy_cases import DummyCaseProvider
+
+    state = tmp_path / "state"
+    state.mkdir()
+    (state / "delivered_dummy.json").write_text(
+        json.dumps({"https://example.org/known": "2026-01-01T00:00:00+00:00"})
+    )
+    (state / "failures_dummy.json").write_text(json.dumps({"bad": {"count": 9}}))
+
+    real_get_cases = DummyCaseProvider.get_cases
+
+    def get_cases(self):
+        assert self.delivered.is_known("https://example.org/known")
+        assert not self.delivered.is_known("https://example.org/new")
+        assert self.failure_tracker.should_skip("bad")
+        return real_get_cases(self)
+
+    monkeypatch.setattr(DummyCaseProvider, "get_cases", get_cases)
+    monkeypatch.setattr(DummyCaseProvider, "TRACK_DELIVERED", True)
+
+    class FakeClient:
+        def post(self, path, data):
+            return {}
+
+    monkeypatch.setattr(
+        "oldp_ingestor.cli.OLDPClient.from_settings", lambda **kw: FakeClient()
+    )
+    fixture_path = _make_fixture_file(CASE_FIXTURES)
+
+    class FakeArgs:
+        provider = "dummy"
+        path = fixture_path
+        limit = None
+        verbose = False
+        state_dir = str(state)
+        results_dir = str(tmp_path / "results")
+
+    assert cmd_cases(FakeArgs()) == 0
+    result = json.loads((tmp_path / "results" / "cases_dummy.json").read_text())
+    assert result["skipped_known"] == 1
+    assert result["skipped_failing"] == 1
+    assert result["skipped"] == 0
+    assert result["created"] > 0
+
+
 def test_cmd_cases_limit(monkeypatch):
     from oldp_ingestor.cli import cmd_cases
 

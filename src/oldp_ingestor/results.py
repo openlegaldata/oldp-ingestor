@@ -18,6 +18,8 @@ def write_result(
     errors,
     status=None,
     invalid=0,
+    skipped_known=0,
+    skipped_failing=0,
 ):
     """Write a JSON result file atomically via tmp+rename.
 
@@ -31,6 +33,12 @@ def write_result(
         skipped: Number of items skipped (409 duplicates).
         errors: Number of errors encountered.
         status: Override status. If None, auto-determined from errors.
+        invalid: Number of items that failed validation before the POST.
+        skipped_known: Documents the provider skipped before fetching them
+            because OLDP already has them (``DeliveredSet``). Not part of
+            ``skipped``, which ``ingest.sh`` compares with ``--limit``.
+        skipped_failing: Documents the provider skipped because they failed
+            to parse on too many runs (``FailureTracker``).
     """
     os.makedirs(results_dir, exist_ok=True)
 
@@ -49,6 +57,8 @@ def write_result(
         "created": created,
         "skipped": skipped,
         "invalid": invalid,
+        "skipped_known": skipped_known,
+        "skipped_failing": skipped_failing,
         "errors": errors,
     }
 

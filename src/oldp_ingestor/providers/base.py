@@ -88,7 +88,7 @@ class CaseProvider(Provider):
     #: ``--state-dir`` set, the CLI attaches a real ``DeliveredSet`` as
     #: ``self.delivered`` and records the ``source_url`` of every case the
     #: API created (201) or already had (409). The provider checks
-    #: ``url in self.delivered`` before downloading a document. Meant for
+    #: ``self.delivered.is_known(url)`` before downloading a document. Meant for
     #: sources that need one extra download per decision (e.g. a PDF), where
     #: re-fetching the whole lookback window each run is expensive. See
     #: ``providers/delivered.py``.

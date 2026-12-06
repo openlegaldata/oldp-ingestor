@@ -164,7 +164,9 @@ in `delivered_juris-<x>.json` before loading the page (see
 [politeness](../../politeness.md)). The first run of a portal still loads
 the whole window and records it, and later runs load only new decisions.
 The same applies to a backfill: once a range has been run, running it
-again costs only the listing pages.
+again costs only the listing pages. Skipped decisions are reported as
+`skipped_known` in the result file ("Skipped N document(s) already in OLDP"
+in the log), and the anomaly check counts them as found.
 
 If a run fails completely (the 2026-12-03 runs of sh, bw, sl, he and th
 all timed out in `Page.goto`, while the portals answered normally from the

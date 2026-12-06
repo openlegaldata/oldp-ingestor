@@ -158,18 +158,26 @@ END_TS=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
 # --- Post-run ---
 
-# Parse created/skipped/errors from result file
+# Parse the counts from the result file. skipped = 409s (compared with
+# INGEST_LIMIT below); skipped_known / skipped_failing = documents the provider
+# dropped before posting them (already in OLDP / failing for good), which the
+# anomaly check counts as found.
 RESULT_FILE="${RESULTS_DIR}/${COMMAND}_${PROVIDER}.json"
-CREATED=0; SKIPPED=0; ERRORS=0; STATUS="unknown"
+CREATED=0; SKIPPED=0; SKIPPED_KNOWN=0; SKIPPED_FAILING=0; ERRORS=0; STATUS="unknown"
 if [[ -f "$RESULT_FILE" ]]; then
-    CREATED=$(python3 -c "import json; d=json.load(open('${RESULT_FILE}')); print(d.get('created',0))" 2>/dev/null || echo 0)
-    SKIPPED=$(python3 -c "import json; d=json.load(open('${RESULT_FILE}')); print(d.get('skipped',0))" 2>/dev/null || echo 0)
-    ERRORS=$(python3 -c "import json; d=json.load(open('${RESULT_FILE}')); print(d.get('errors',0))" 2>/dev/null || echo 0)
-    STATUS=$(python3 -c "import json; d=json.load(open('${RESULT_FILE}')); print(d.get('status','unknown'))" 2>/dev/null || echo unknown)
+    read -r CREATED SKIPPED SKIPPED_KNOWN SKIPPED_FAILING ERRORS STATUS < <(
+        python3 - "$RESULT_FILE" <<'PY' 2>/dev/null || echo "0 0 0 0 0 unknown"
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(*(int(d.get(k, 0)) for k in
+        ("created", "skipped", "skipped_known", "skipped_failing", "errors")),
+      d.get("status", "unknown"))
+PY
+    )
 fi
 
 # Append to history
-echo "{\"provider\":\"${PROVIDER}\",\"command\":\"${COMMAND}\",\"finished_at\":\"${END_TS}\",\"created\":${CREATED},\"skipped\":${SKIPPED},\"errors\":${ERRORS},\"status\":\"${STATUS}\",\"exit_code\":${EXIT_CODE}}" >> "$HISTORY_FILE"
+echo "{\"provider\":\"${PROVIDER}\",\"command\":\"${COMMAND}\",\"finished_at\":\"${END_TS}\",\"created\":${CREATED},\"skipped\":${SKIPPED},\"skipped_known\":${SKIPPED_KNOWN},\"skipped_failing\":${SKIPPED_FAILING},\"errors\":${ERRORS},\"status\":\"${STATUS}\",\"exit_code\":${EXIT_CODE}}" >> "$HISTORY_FILE"
 
 # Update state file on success OR partial success.
 # Skip if the limit was hit — more cases remain in the same date range,
@@ -212,7 +220,7 @@ $(tail -20 "${LOG_DIR}/${COMMAND}-${PROVIDER}.log" 2>/dev/null || echo '(no log)
         --body "$CRASH_MSG" 2>/dev/null || true
 fi
 
-echo "[${END_TS}] Finished: ${COMMAND} ${PROVIDER} (exit ${EXIT_CODE}, created=${CREATED}, skipped=${SKIPPED}, errors=${ERRORS})"
+echo "[${END_TS}] Finished: ${COMMAND} ${PROVIDER} (exit ${EXIT_CODE}, created=${CREATED}, skipped=${SKIPPED}, skipped_known=${SKIPPED_KNOWN}, skipped_failing=${SKIPPED_FAILING}, errors=${ERRORS})"
 
 # --- Back up logs/results/state to the HF object store ---
 # Incremental sync of the logs (active + rotated timestamped backups),

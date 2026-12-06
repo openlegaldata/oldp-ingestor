@@ -14,7 +14,7 @@ Environment variables:
     ANOMALY_HIGH_THRESHOLD    — flag if created > baseline * threshold (default: 5.0)
     ANOMALY_CORPUS_STALL_DAYS — flag if no provider created a document in
                                 this many days (default: 3, 0 disables)
-    ANOMALY_ZERO_MIN_BASELINE — min baseline avg (created+skipped) for a
+    ANOMALY_ZERO_MIN_BASELINE — min baseline avg found (see found()) for a
                                 found-nothing run to count as ZERO (default: 1.0);
                                 below this the provider is treated as sparse
     STALE_HOURS_HTTP          — HTTP provider stale after N hours (default: 36)
@@ -35,9 +35,9 @@ LOW_THRESHOLD = float(os.environ.get("ANOMALY_LOW_THRESHOLD", "0.2"))
 HIGH_THRESHOLD = float(os.environ.get("ANOMALY_HIGH_THRESHOLD", "5.0"))
 STALE_HOURS_HTTP = int(os.environ.get("STALE_HOURS_HTTP", "36"))
 STALE_HOURS_PLAYWRIGHT = int(os.environ.get("STALE_HOURS_PLAYWRIGHT", "192"))
-# A run that found nothing (created=0 AND skipped=0) is only an anomaly for a
+# A run that found nothing (found() == 0) is only an anomaly for a
 # provider that normally finds documents. If the baseline average of
-# (created+skipped) is below this, the provider is treated as legitimately
+# found() is below this, the provider is treated as legitimately
 # sparse — a small court or an empty rolling window — and a quiet day is not
 # flagged. Most OLDP providers are low-volume, so without this they false-alarm.
 ZERO_MIN_BASELINE = float(os.environ.get("ANOMALY_ZERO_MIN_BASELINE", "1.0"))
@@ -131,16 +131,33 @@ def get_provider_history(entries, provider, command):
     ]
 
 
+def found(run):
+    """Documents a run saw at the source, new or not.
+
+    ``created`` (new), ``skipped`` (409, already in OLDP), ``skipped_known``
+    (already in OLDP, skipped by the provider before fetching -- DeliveredSet)
+    and ``skipped_failing`` (failing for good, skipped by the provider --
+    FailureTracker). Entries written before the last two existed count them
+    as 0.
+    """
+    return sum(
+        run.get(k, 0)
+        for k in ("created", "skipped", "skipped_known", "skipped_failing")
+    )
+
+
 def check_anomaly(provider, command, history):
     """Check latest run against rolling baseline. Returns (anomaly_type, message) or None.
 
     Counts mean: ``created`` = new cases ingested, ``skipped`` = cases found
-    but already in OLDP (409 dedup). In the rolling-window-with-dedup model a
-    healthy provider in steady state re-sees its window each run, so
-    ``created`` is naturally 0 most days while ``skipped`` > 0; only genuinely
-    new decisions bump ``created``. Anomalies are judged against ``found`` =
-    ``created + skipped`` (did it see anything at all?) so quiet, low-volume
-    providers are not mistaken for broken ones.
+    but already in OLDP (409 dedup), ``skipped_known`` / ``skipped_failing`` =
+    documents the provider skipped itself (already in OLDP / failing for
+    good). In the rolling-window-with-dedup model a healthy provider in steady
+    state re-sees its window each run, so ``created`` is naturally 0 most days
+    while the skipped counts are > 0; only genuinely new decisions bump
+    ``created``. Anomalies are judged against :func:`found` (did it see
+    anything at all?) so quiet, low-volume providers are not mistaken for
+    broken ones.
     """
     runs = get_provider_history(history, provider, command)
     if not runs:
@@ -148,8 +165,8 @@ def check_anomaly(provider, command, history):
 
     latest = runs[-1]
     created = latest.get("created", 0)
-    skipped = latest.get("skipped", 0)
-    found = created + skipped
+    latest_found = found(latest)
+    seen_existing = latest_found - created  # found, but nothing new to ingest
     errors = latest.get("errors", 0)
     status = latest.get("status", "unknown")
     exit_code = latest.get("exit_code", 0)
@@ -177,15 +194,13 @@ def check_anomaly(provider, command, history):
     # normally finds documents; a genuinely sparse provider (small court,
     # empty rolling window) is expected to be quiet, so suppress it. Returns
     # here either way so a sparse quiet day never falls through to LOW.
-    if found == 0 and status == "ok":
-        baseline_found = sum(
-            r.get("created", 0) + r.get("skipped", 0) for r in baseline_runs
-        ) / len(baseline_runs)
+    if latest_found == 0 and status == "ok":
+        baseline_found = sum(found(r) for r in baseline_runs) / len(baseline_runs)
         if baseline_found >= ZERO_MIN_BASELINE:
             return (
                 "ZERO",
-                f"{command}/{provider}: found nothing (created=0, skipped=0) "
-                f"but baseline avg found {baseline_found:.1f}",
+                f"{command}/{provider}: found nothing (created=0, no skipped "
+                f"documents) but baseline avg found {baseline_found:.1f}",
             )
         return None
 
@@ -193,10 +208,10 @@ def check_anomaly(provider, command, history):
     if avg == 0:
         return None  # can't compute ratio
 
-    # LOW — fewer *documents* than usual. Only when skipped==0: a run that
-    # creates 0 but skips many just re-saw its window (nothing new), which is
-    # healthy, not a drop.
-    if skipped == 0 and created < avg * LOW_THRESHOLD:
+    # LOW — fewer *documents* than usual. Only when nothing was skipped: a
+    # run that creates 0 but skips many just re-saw its window (nothing new),
+    # which is healthy, not a drop.
+    if seen_existing == 0 and created < avg * LOW_THRESHOLD:
         return (
             "LOW",
             f"{command}/{provider}: created={created} < baseline avg {avg:.0f} * {LOW_THRESHOLD} = {avg * LOW_THRESHOLD:.0f}",

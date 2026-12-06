@@ -198,6 +198,18 @@ def test_skip_log_emitted_once_per_run(tmp_path, caplog):
     assert len(skip_records) == 1
 
 
+def test_skipped_count_counts_distinct_docs_per_run(tmp_path):
+    t = FailureTracker(state_dir=str(tmp_path), provider="by", max_retries=1)
+    t.record_failure("doc-1", "boom")
+    t.record_failure("doc-2", "boom")
+    assert t.skipped_count == 0
+    for _ in range(3):
+        assert t.should_skip("doc-1")
+    assert not t.should_skip("doc-3")  # never failed
+    assert t.skipped_count == 1
+    assert NullFailureTracker().skipped_count == 0
+
+
 # ---------------------------------------------------------------------------
 # Long error message truncation
 # ---------------------------------------------------------------------------
