@@ -36,3 +36,16 @@ def test_null_set():
     s = NullDeliveredSet()
     s.add("u1")
     assert "u1" not in s and len(s) == 0
+    assert s.is_known("u1") is False and s.known_count == 0
+
+
+def test_is_known_counts_distinct_hits(tmp_path):
+    s = DeliveredSet(str(tmp_path), "juris-mv")
+    s.add("u1")
+    s.add("u2")
+    assert s.is_known("u1") and s.is_known("u1")  # same document twice
+    assert not s.is_known("u3")
+    assert "u2" in s  # plain membership does not count as a skip
+    assert s.known_count == 1
+    # A new instance (= next run) starts counting from zero.
+    assert DeliveredSet(str(tmp_path), "juris-mv").known_count == 0

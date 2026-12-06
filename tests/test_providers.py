@@ -6838,9 +6838,10 @@ def test_juris_get_cases_date_branch_page1(monkeypatch):
     assert cases[0]["date"] == "2025-06-15"
 
 
-def test_juris_skips_delivered_documents(monkeypatch):
+def test_juris_skips_delivered_documents(monkeypatch, tmp_path):
     """Documents whose URL OLDP already has are not loaded again."""
     from oldp_ingestor.providers.de.juris import BbBeCaseProvider
+    from oldp_ingestor.providers.delivered import DeliveredSet
 
     assert BbBeCaseProvider.TRACK_DELIVERED is True
     detail_html = """<html><body><table>
@@ -6867,12 +6868,13 @@ def test_juris_skips_delivered_documents(monkeypatch):
     monkeypatch.setattr(BbBeCaseProvider, "close", lambda self: None)
 
     provider = BbBeCaseProvider(date_from="2025-01-01", request_delay=0)
-    known = provider._case_detail_url("JDOC001")
-    provider.delivered = {known}  # any container works
+    provider.delivered = DeliveredSet(str(tmp_path), "juris-bb")
+    provider.delivered.add(provider._case_detail_url("JDOC001"))
 
     cases = provider.get_cases()
     assert loaded == [provider._case_detail_url("JDOC002")]
     assert [c["source_url"] for c in cases] == [loaded[0]]
+    assert provider.delivered.known_count == 1  # reported as skipped_known
 
 
 def test_juris_get_cases_date_branch_submit_error(monkeypatch):
@@ -7452,8 +7454,9 @@ def test_juris_wait_selector_includes_modern_classes():
         assert token in sel, f"{token} missing from WAIT_SELECTOR"
 
 
-def test_sn_ovg_skips_delivered_pdfs(monkeypatch):
+def test_sn_ovg_skips_delivered_pdfs(monkeypatch, tmp_path):
     from oldp_ingestor.providers.de.sn_ovg import SnOvgCaseProvider
+    from oldp_ingestor.providers.delivered import DeliveredSet
 
     assert SnOvgCaseProvider.TRACK_DELIVERED is True
     cls = _sn_ovg_mock(monkeypatch, _SN_OVG_RESULTS)
@@ -7466,9 +7469,11 @@ def test_sn_ovg_skips_delivered_pdfs(monkeypatch):
     monkeypatch.setattr(SnOvgCaseProvider, "_extract_text_from_pdf", pdf)
     provider = cls(request_delay=0)
     known = provider.get_cases()[1]["source_url"]
-    provider.delivered = {known}  # any container works
+    provider.delivered = DeliveredSet(str(tmp_path), "sn-ovg")
+    provider.delivered.add(known)
     fetched.clear()
 
     cases = provider.get_cases()
     assert [c["file_number"] for c in cases] == ["3 B 36/26"]
     assert known not in fetched and len(fetched) == 1
+    assert provider.delivered.known_count == 1  # reported as skipped_known

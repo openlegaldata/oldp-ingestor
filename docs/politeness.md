@@ -145,13 +145,37 @@ The `DeliveredSet` (`providers/delivered.py`) records, per provider, the
 `source_url` of every case the API created (201) or already had (409). The CLI
 writes the records, so a case whose post failed is not recorded and is tried
 again next run. A provider opts in with `TRACK_DELIVERED = True` and checks
-`url in self.delivered` before downloading. It uses the same `--state-dir`
+`self.delivered.is_known(url)` before downloading. It uses the same `--state-dir`
 (`OLDP_STATE_DIR`) as the `FailureTracker`, which writes
 `<state-dir>/delivered_<provider>.json`. Without a state dir it is a no-op.
 
 Wired in: `sn-ovg` (one PDF per decision) and `juris-*` (one Playwright
 page load per decision). Deleting the file makes the next run fetch the
 whole window once and record it again.
+
+### Counting what a provider skips
+
+A document a provider skips itself never reaches the CLI, so it is not in
+`created` or `skipped`. The run reports such documents separately in the
+result file, in the `scripts/ingest.sh` history line and in the summary log:
+
+| Field | Meaning | Counted by |
+|---|---|---|
+| `skipped` | posted, OLDP answered 409 | CLI |
+| `skipped_known` | not fetched, already in OLDP | `DeliveredSet.is_known()` |
+| `skipped_failing` | not fetched, failed to parse on `--max-doc-retries` runs | `FailureTracker.should_skip()` |
+
+Both counters count each document once per run. `scripts/anomaly-detect.py`
+treats all of them as found, so a run that only re-saw known documents is a
+quiet day, not a `ZERO` anomaly. Before this (0.1.20 to 0.1.21) every juris
+day without new decisions raised `ZERO`. `skipped_known` and
+`skipped_failing` stay out of `skipped` on purpose: `ingest.sh` (and
+wrapper scripts built on its result file) compare `created + skipped` with
+`INGEST_LIMIT` to tell whether the run hit `--limit`, and the provider-side
+skips don't count toward the limit.
+
+A provider that skips documents some other way must count them the same
+way, or its quiet days alert.
 
 ## Cron operation
 

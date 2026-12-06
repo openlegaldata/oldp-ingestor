@@ -240,7 +240,11 @@ oldp-ingestor --results-dir results cases --provider rii
 # writes results/cases_rii.json
 ```
 
-Result files contain: provider, command, timestamps, duration, status, created/skipped/errors counts.
+Result files contain: provider, command, timestamps, duration, status, and the counts
+created, skipped (409), invalid, skipped_known (DeliveredSet), skipped_failing
+(FailureTracker) and errors. `scripts/ingest.sh` writes created, skipped, skipped_known,
+skipped_failing, errors, status and exit code to `ingestion-history.jsonl`, which
+`scripts/anomaly-detect.py` reads.
 
 Status values: `ok` (no errors), `partial` (some errors, run completed), `error` (crash).
 
@@ -302,7 +306,14 @@ for the provider's `coverage_court_filter()` (`COVERAGE_COURT_FILTER`, else
    publishes weeks after the decision date set a class-level `LOOKBACK_DAYS`
    (currently ns 60, sn 90, sn-verfgh 90, sn-ovg 120, juris-* 90, ris (cases) 90, rii 90), exposed via `oldp-ingestor providers`
    as `lookback_days`. `INGEST_WINDOW_DAYS` still overrides both.
-9. **The Docker image installs from `uv.lock`**: the Dockerfile builds the
+9. **Provider-side skips must be counted**: a provider that skips a listed
+   document before yielding it must do so through `self.delivered.is_known(url)`
+   (already in OLDP) or `self.failure_tracker.should_skip(doc_id)` (failing for
+   good). The CLI reports those counts as `skipped_known` / `skipped_failing`,
+   and the anomaly check counts them as found. A skip it can't see turns every
+   quiet day into a `ZERO` alert. Keep them out of `skipped`: `ingest.sh`
+   compares `created + skipped` with `INGEST_LIMIT`. See `docs/politeness.md`.
+10. **The Docker image installs from `uv.lock`**: the Dockerfile builds the
    image from `uv export --locked` (hash-checked) and then installs the wheel
    with `--no-deps`. The image therefore ships exactly the versions CI tests.
    To bump a dependency, run `uv lock --upgrade` (or `-P <pkg>`) in a PR. If

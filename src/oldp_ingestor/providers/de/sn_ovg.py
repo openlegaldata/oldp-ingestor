@@ -211,7 +211,7 @@ class SnOvgCaseProvider(ScraperBaseClient, CaseProvider):
             # that ignores the range.
             if not self._is_within_date_range(entry["date"]):
                 continue
-            if entry["pdf_url"] in self.delivered:
+            if self.delivered.is_known(entry["pdf_url"]):
                 known += 1
                 continue
             if self.failure_tracker.should_skip(entry["doc_id"]):

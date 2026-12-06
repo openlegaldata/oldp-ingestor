@@ -8,7 +8,7 @@ that rate-limits bursts answers part of it with 403.
 
 :class:`DeliveredSet` persists, per provider, the ``source_url`` of every
 case the API accepted (201) or already had (409). A provider that sets
-``TRACK_DELIVERED = True`` checks ``url in self.delivered`` before it
+``TRACK_DELIVERED = True`` checks ``self.delivered.is_known(url)`` before it
 downloads anything and skips known documents. The CLI records the URLs, so
 a case that failed to post is never marked and is tried again next run.
 
@@ -35,6 +35,13 @@ class NullDeliveredSet:
         return False
 
     def __len__(self) -> int:
+        return 0
+
+    def is_known(self, key: str) -> bool:
+        return False
+
+    @property
+    def known_count(self) -> int:
         return 0
 
     def add(self, key: str) -> None:
@@ -66,6 +73,9 @@ class DeliveredSet:
         self._path = os.path.join(state_dir, f"delivered_{provider}.json")
         self._lock = threading.Lock()
         self._state: dict[str, str] = self._load()
+        # Keys a provider skipped this run via is_known() (one run = one
+        # instance); reported by the CLI as ``skipped_known``.
+        self._known_hits: set[str] = set()
 
     def _load(self) -> dict[str, str]:
         if not os.path.isfile(self._path):
@@ -101,6 +111,22 @@ class DeliveredSet:
 
     def __len__(self) -> int:
         return len(self._state)
+
+    def is_known(self, key: str) -> bool:
+        """Return True if *key* was delivered before; counts it as skipped.
+
+        Providers call this (not ``in``) before downloading a document, so the
+        run can report how many documents it skipped as already in OLDP.
+        """
+        if key in self._state:
+            self._known_hits.add(key)
+            return True
+        return False
+
+    @property
+    def known_count(self) -> int:
+        """Distinct documents skipped via :meth:`is_known` in this run."""
+        return len(self._known_hits)
 
     def add(self, key: str) -> None:
         """Record *key*; a no-op for an empty or already known key."""

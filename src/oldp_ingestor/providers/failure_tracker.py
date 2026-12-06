@@ -51,6 +51,10 @@ class NullFailureTracker:
     def stats(self) -> dict:
         return {"tracked": 0, "exhausted": 0}
 
+    @property
+    def skipped_count(self) -> int:
+        return 0
+
 
 class FailureTracker:
     """JSON-backed retry counter shared across cron runs.
@@ -159,6 +163,11 @@ class FailureTracker:
             )
             self._already_logged_skip.add(doc_id)
         return True
+
+    @property
+    def skipped_count(self) -> int:
+        """Distinct documents :meth:`should_skip` skipped in this run."""
+        return len(self._already_logged_skip)
 
     def record_failure(self, doc_id: str, error: Any) -> bool:
         """Increment the failure counter for *doc_id*. Returns True if this

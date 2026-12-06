@@ -22,7 +22,7 @@ def mod():
     return m
 
 
-def _run(created=0, skipped=0, errors=0, status="ok", exit_code=0):
+def _run(created=0, skipped=0, errors=0, status="ok", exit_code=0, **extra):
     return {
         "provider": "p",
         "command": "cases",
@@ -31,6 +31,7 @@ def _run(created=0, skipped=0, errors=0, status="ok", exit_code=0):
         "errors": errors,
         "status": status,
         "exit_code": exit_code,
+        **extra,
     }
 
 
@@ -216,3 +217,36 @@ def test_check_all_surfaces_the_stall(mod, monkeypatch, capsys):
 
     assert any(t == "CORPUS_STALL" for t, _ in issues), issues
     assert "CORPUS_STALL" in capsys.readouterr().out
+
+
+def test_provider_skipped_known_counts_as_found(mod):
+    # juris-mv on 2026-12-06: every listed decision was already in OLDP and
+    # skipped by the provider (DeliveredSet) -> created=0, skipped=0 but
+    # skipped_known=27. That is a healthy quiet day, not ZERO.
+    history = [_run(created=2, skipped=9) for _ in range(13)] + [_run(skipped_known=27)]
+    assert mod.check_anomaly("p", "cases", history) is None
+
+
+def test_provider_skipped_failing_counts_as_found(mod):
+    history = [_run(skipped=5) for _ in range(13)] + [_run(skipped_failing=2)]
+    assert mod.check_anomaly("p", "cases", history) is None
+
+
+def test_baseline_of_known_skips_still_flags_zero(mod):
+    # A provider whose runs normally only see known documents, then sees
+    # nothing at all: the source went silent.
+    history = [_run(skipped_known=20) for _ in range(13)] + [_run()]
+    result = mod.check_anomaly("p", "cases", history)
+    assert result is not None and result[0] == "ZERO"
+    assert "baseline avg found 20.0" in result[1]
+
+
+def test_known_skips_suppress_low(mod):
+    # Nothing new but the window was re-seen via the DeliveredSet: not LOW.
+    history = [_run(created=10) for _ in range(13)] + [_run(skipped_known=30)]
+    assert mod.check_anomaly("p", "cases", history) is None
+
+
+def test_found_defaults_missing_fields(mod):
+    assert mod.found({"created": 1, "skipped": 2}) == 3
+    assert mod.found(_run(created=1, skipped_known=2, skipped_failing=3)) == 6

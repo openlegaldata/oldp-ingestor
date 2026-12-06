@@ -783,7 +783,7 @@ class JurisCaseProvider(LookupMixin, PlaywrightBaseClient, CaseProvider):
                         break
 
                 for doc_id in ids:
-                    if self._case_detail_url(doc_id) in self.delivered:
+                    if self.delivered.is_known(self._case_detail_url(doc_id)):
                         known += 1
                         continue
                     try:

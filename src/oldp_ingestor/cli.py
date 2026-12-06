@@ -42,6 +42,8 @@ def _write_result_and_return(
     errors,
     status,
     invalid=0,
+    skipped_known=0,
+    skipped_failing=0,
 ):
     """Write result file (if configured) and return the appropriate exit code."""
     finished_at = datetime.now(timezone.utc)
@@ -56,6 +58,8 @@ def _write_result_and_return(
             created=created,
             skipped=skipped,
             invalid=invalid,
+            skipped_known=skipped_known,
+            skipped_failing=skipped_failing,
             errors=errors,
             status=status,
         )
@@ -486,12 +490,21 @@ def cmd_cases(args):
         if failed_cases and args.results_dir:
             _save_failed_cases(args.results_dir, args.provider, failed_cases)
 
+        # Documents the provider dropped before yielding them: already in
+        # OLDP (DeliveredSet) or failing for good (FailureTracker). Reported
+        # apart from ``skipped`` (409s), which ingest.sh compares with
+        # --limit; the anomaly check counts them as found.
+        skipped_known = provider.delivered.known_count
+        skipped_failing = provider.failure_tracker.skipped_count
         logger.info(
-            "Summary: cases created=%d skipped=%d invalid=%d errors=%d",
+            "Summary: cases created=%d skipped=%d invalid=%d errors=%d "
+            "skipped_known=%d skipped_failing=%d",
             cases_created,
             cases_skipped,
             cases_invalid,
             cases_errors,
+            skipped_known,
+            skipped_failing,
         )
 
         tracker_stats = provider.failure_tracker.stats()
@@ -524,6 +537,8 @@ def cmd_cases(args):
             created=cases_created,
             skipped=cases_skipped,
             invalid=cases_invalid,
+            skipped_known=skipped_known,
+            skipped_failing=skipped_failing,
             errors=cases_errors,
             status=status,
         )
