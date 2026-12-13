@@ -62,6 +62,56 @@ SN_OLDP_SLUGS = {
 # Reverse map: value -> court name
 _COURT_BY_VALUE = {v: k for k, v in COURTS.items()}
 
+# A decision type as a single word: "Urteil", "Beschluss", "Endurteil",
+# "Hinweisbeschluss", "Versäumnisurteil", ... ("Beschluß" before 2006).
+_TYPE_WORD = (
+    r"(?:[A-ZÄÖÜ][a-zäöüß]*(?:urteil|beschlu(?:ss|ß)|verfügung|gerichtsbescheid)"
+    r"|Urteil|Beschlu(?:ss|ß)|Verfügung|Gerichtsbescheid)"
+)
+_DATE = r"\d{1,2}\.\s*(?:\d{1,2}\.|[A-Za-zä]+)\s*\d{4}"
+
+# The heading is searched in the head of the document only, so that a
+# "Beschluss:" inside the operative part of a judgment is not picked up.
+_HEADING_SEARCH_CHARS = 3000
+
+
+def _normalise_type(raw: str) -> str:
+    return raw.capitalize().replace("luß", "luss")
+
+
+def extract_case_type(text: str, file_number: str = "") -> str | None:
+    """Find the decision type in the text of an ESAMOSplus PDF.
+
+    The result table has no type column, so the type is read from the PDF:
+
+    1. The citation line the court prints after the Leitsatz, e.g.
+       ``OLG Dresden, 4. Zivilsenat, Urteil vom 9. Juni 2026, Az.: 4 U 1406/25``.
+       It must name *file_number*, because a Leitsatz often cites other
+       decisions in the same form.
+    2. Otherwise the heading of the decision, a line of its own such as
+       ``URTEIL``, ``BESCHLUSS`` or ``B E S C H L U S S``.
+
+    Returns ``None`` when neither is found.
+    """
+    if file_number:
+        az = r"\s*".join(re.escape(part) for part in file_number.split())
+        citation = re.search(
+            rf"\b(?P<type>{_TYPE_WORD})\s+vom\s+{_DATE}\s*,?\s*"
+            rf"(?:-\s*|Az\.?\s*:?\s*){az}(?![\w/])",
+            text,
+        )
+        if citation:
+            return _normalise_type(citation.group("type"))
+
+    for line in text[:_HEADING_SEARCH_CHARS].splitlines():
+        line = line.strip()
+        if re.fullmatch(r"(?:\S ){2,}\S", line):  # letter-spaced heading
+            line = line.replace(" ", "")
+        if re.fullmatch(_TYPE_WORD, line.capitalize()):
+            return _normalise_type(line)
+
+    return None
+
 
 class SnCaseProvider(PlaywrightBaseClient, CaseProvider):
     """Fetches case law from ESAMOSplus (Saxon ordinary courts).
@@ -347,6 +397,11 @@ class SnCaseProvider(PlaywrightBaseClient, CaseProvider):
                                 content = "\n".join(f"<p>{t}</p>" for t in paragraphs)
                                 if len(content) >= 10:
                                     entry["content"] = content
+                                    case_type = extract_case_type(
+                                        "\n".join(paragraphs), entry["file_number"]
+                                    )
+                                    if case_type:
+                                        entry["type"] = case_type
                                     # download.url is the PDF request URL
                                     entry["source_url"] = download.url or SEARCH_URL
                     except Exception as exc:

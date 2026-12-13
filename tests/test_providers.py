@@ -6009,6 +6009,56 @@ def test_sn_parse_results_table_missing():
     assert len(entries) == 0
 
 
+@pytest.mark.parametrize(
+    ("text", "file_number", "expected"),
+    [
+        # Citation line after the Leitsatz wins over the heading ("ENDURTEIL").
+        (
+            "Leitsatz: ... (Festhaltung Senat, Beschluss vom 5.7.2022 - 4 U 657/21).\n"
+            "OLG Dresden, 14. Zivilsenat, Urteil vom 21. Juli 2026, Az.: 14 U 19/26\n"
+            "IM NAMEN DES VOLKES\nENDURTEIL\nIn dem Rechtsstreit",
+            "14 U 19/26",
+            "Urteil",
+        ),
+        # A decision cited in the Leitsatz is not the decision itself.
+        (
+            "Leitsatz: wie Senat, Urteil vom 5.7.2022 - 4 U 657/21\n"
+            "Aktenzeichen: 4 W 65/26\nBESCHLUSS\nIn Sachen",
+            "4 W 65/26",
+            "Beschluss",
+        ),
+        ("OLG Dresden, Beschluss vom 20.08.2026 - 4 W 65/26", "4 W 65/26", "Beschluss"),
+        # "4 U 1406/25" must not match the citation of "4 U 1406/251".
+        (
+            "Urteil vom 1.2.2026, Az.: 4 U 1406/251\nBESCHLUSS",
+            "4 U 1406/25",
+            "Beschluss",
+        ),
+        (
+            "Aktenzeichen: 1 O 1/20\nB E S C H L U S S\nIn Sachen",
+            "1 O 1/20",
+            "Beschluss",
+        ),
+        ("Aktenzeichen: 1 O 1/99\nBeschluß\nIn Sachen", "1 O 1/99", "Beschluss"),
+        ("IM NAMEN DES VOLKES\nVERSÄUMNISURTEIL\n", "1 O 1/20", "Versäumnisurteil"),
+        (
+            "Hinweisbeschluss vom 3. Mai 2024, Az.: 4 U 1/24",
+            "4 U 1/24",
+            "Hinweisbeschluss",
+        ),
+        ("IM NAMEN DES VOLKES\nURTEIL", "", "Urteil"),
+        # Heading only counts in the head of the document.
+        ("x" * 3000 + "\nBeschluss\n", "1 O 1/20", None),
+        ("Der Beschluss vom 1.2.2020 wird aufgehoben.", "1 O 1/20", None),
+        ("", "1 O 1/20", None),
+    ],
+)
+def test_sn_extract_case_type(text, file_number, expected):
+    from oldp_ingestor.providers.de.sn import extract_case_type
+
+    assert extract_case_type(text, file_number) == expected
+
+
 def test_sn_get_cases_with_mock(monkeypatch, tmp_path):
     """Full ESAMOSplus integration test with mocked Playwright."""
     import pymupdf
@@ -6018,7 +6068,11 @@ def test_sn_get_cases_with_mock(monkeypatch, tmp_path):
     # Create a small test PDF
     doc = pymupdf.open()
     page_obj = doc.new_page()
-    page_obj.insert_text((72, 72), "Test ESAMOSplus content.")
+    page_obj.insert_text(
+        (72, 72),
+        "Test ESAMOSplus content.\n"
+        "OLG Dresden, 3. Zivilsenat, Beschluss vom 30. Oktober 2009, Az.: 3 W 1105/09",
+    )
     pdf_path = tmp_path / "test.pdf"
     doc.save(str(pdf_path))
     doc.close()
@@ -6108,6 +6162,7 @@ def test_sn_get_cases_with_mock(monkeypatch, tmp_path):
 
     assert len(cases) == 1
     assert cases[0]["court_name"] == "Oberlandesgericht Dresden"
+    assert cases[0]["type"] == "Beschluss"
     assert cases[0]["file_number"] == "3 W 1105/09"
     assert cases[0]["date"] == "2009-10-30"
     assert cases[0]["abstract"] == "Test abstract"

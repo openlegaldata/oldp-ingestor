@@ -70,6 +70,7 @@ Content is retrieved by:
 | Cell[2] | `file_number` | From results table |
 | Cell[2] `title` attr | `abstract` | Optional, strip "Leitsatz:" prefix |
 | PDF text | `content` | Extracted via pymupdf |
+| PDF text | `type` | Optional. From the citation line after the Leitsatz (`…, Urteil vom 9. Juni 2026, Az.: 4 U 1406/25`), else from the heading line (`URTEIL`, `BESCHLUSS`). The result table has no type column. |
 
 ## Pagination
 
