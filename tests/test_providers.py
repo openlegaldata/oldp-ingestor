@@ -1733,6 +1733,41 @@ def test_circuit_breaker_resets_on_success(monkeypatch):
     assert hc._LIMITER._fails.get("host.example", 0) == 0
 
 
+def test_circuit_breaker_open_refuses_without_request(monkeypatch):
+    """Once a host has tripped, later calls fail at once, without a request,
+    even when the caller caught the first BlockedHostError."""
+    import requests as req
+    from oldp_ingestor.providers import http_client as hc
+
+    monkeypatch.setattr(hc.time, "sleep", lambda s: None)
+    calls = []
+
+    def always_fail(self, method, url, timeout=None, **kwargs):
+        calls.append(url)
+        raise req.ConnectionError("network down")
+
+    monkeypatch.setattr(hc.requests.Session, "request", always_fail)
+    client = hc.HttpBaseClient(request_delay=0, max_rpm=0, circuit_breaker_threshold=2)
+    with pytest.raises(req.ConnectionError):
+        client._request_with_retry("GET", "https://down.example/a")
+    with pytest.raises(hc.BlockedHostError):  # second failure trips it
+        client._request_with_retry("GET", "https://down.example/a")
+    sent = len(calls)
+    assert sent == 2 * (hc.MAX_RETRIES + 1)
+
+    # A new client (another provider instance) sees the same open circuit.
+    other = hc.HttpBaseClient(request_delay=0, max_rpm=0, circuit_breaker_threshold=2)
+    for c in (client, other):
+        with pytest.raises(hc.BlockedHostError):
+            c._request_with_retry("GET", "https://down.example/b")
+    assert len(calls) == sent
+
+    # Other hosts are unaffected.
+    with pytest.raises(req.ConnectionError) as ei:
+        client._request_with_retry("GET", "https://up.example/")
+    assert not isinstance(ei.value, hc.BlockedHostError)
+
+
 def test_http_base_client_no_proxy_leaves_proxies_empty():
     from oldp_ingestor.providers.http_client import HttpBaseClient
 
@@ -6419,8 +6454,8 @@ def test_rii_get_date_search_page(monkeypatch):
     assert ids == ["jb-PAGE2DOC"]
 
 
-def test_rii_fetch_and_parse_cases(monkeypatch):
-    """_fetch_and_parse_cases downloads ZIPs, parses XML, appends cases."""
+def test_rii_iter_parsed_cases(monkeypatch):
+    """_iter_parsed_cases downloads ZIPs, parses XML, appends cases."""
     import io
     import zipfile
 
@@ -6461,16 +6496,14 @@ def test_rii_fetch_and_parse_cases(monkeypatch):
     )
 
     provider = RiiCaseProvider(request_delay=0)
-    cases = []
-    reached_limit = provider._fetch_and_parse_cases(["TESTDOC"], cases)
-    assert reached_limit is False
+    cases = list(provider._iter_parsed_cases(["TESTDOC"]))
     assert len(cases) == 1
     assert cases[0]["court_name"] == "BGH"
     assert cases[0]["file_number"] == "1 ZR 99/24"
 
 
-def test_rii_fetch_and_parse_cases_limit(monkeypatch):
-    """_fetch_and_parse_cases returns True when limit is reached."""
+def test_rii_iter_cases_limit(monkeypatch):
+    """iter_cases stops after ``limit`` cases."""
     import io
     import zipfile
 
@@ -6504,19 +6537,21 @@ def test_rii_fetch_and_parse_cases_limit(monkeypatch):
         def raise_for_status(self):
             pass
 
-    monkeypatch.setattr(
-        RiiCaseProvider, "_request_with_retry", lambda self, *a, **kw: FakeResp()
-    )
+    class SearchResp:
+        text = '<a href="?doc.id=DOC1&x=1">L</a><a href="?doc.id=DOC2&x=1">L</a>'
 
-    provider = RiiCaseProvider(limit=1, request_delay=0)
-    cases = []
-    reached_limit = provider._fetch_and_parse_cases(["DOC1", "DOC2"], cases)
-    assert reached_limit is True
+    def fake_get(self, url, **kwargs):
+        return SearchResp() if "Suchportlet2" in url else FakeResp()
+
+    monkeypatch.setattr(RiiCaseProvider, "_get", fake_get)
+
+    provider = RiiCaseProvider(date_from="2024-01-01", limit=1, request_delay=0)
+    cases = list(provider.iter_cases())
     assert len(cases) == 1
 
 
-def test_rii_fetch_and_parse_cases_date_filter(monkeypatch):
-    """_fetch_and_parse_cases skips cases outside date range to save memory."""
+def test_rii_iter_parsed_cases_date_filter(monkeypatch):
+    """_iter_parsed_cases skips cases outside date range to save memory."""
     import io
     import zipfile
 
@@ -6564,14 +6599,13 @@ def test_rii_fetch_and_parse_cases_date_filter(monkeypatch):
     provider = RiiCaseProvider(
         date_from="2024-01-01", date_to="2024-12-31", request_delay=0
     )
-    cases = []
-    provider._fetch_and_parse_cases(["IN_RANGE", "OUT_RANGE"], cases)
+    cases = list(provider._iter_parsed_cases(["IN_RANGE", "OUT_RANGE"]))
     assert len(cases) == 1
     assert cases[0]["date"] == "2024-06-01"
 
 
-def test_rii_fetch_and_parse_cases_zip_error(monkeypatch):
-    """_fetch_and_parse_cases skips docs when ZIP download fails."""
+def test_rii_iter_parsed_cases_zip_error(monkeypatch):
+    """_iter_parsed_cases skips docs when ZIP download fails."""
     import requests
 
     from oldp_ingestor.providers.de.rii import RiiCaseProvider
@@ -6582,27 +6616,21 @@ def test_rii_fetch_and_parse_cases_zip_error(monkeypatch):
     monkeypatch.setattr(RiiCaseProvider, "_get_xml_from_zip", mock_get_xml_from_zip)
 
     provider = RiiCaseProvider(request_delay=0)
-    cases = []
-    reached_limit = provider._fetch_and_parse_cases(["FAIL1"], cases)
-    assert reached_limit is False
-    assert len(cases) == 0
+    assert list(provider._iter_parsed_cases(["FAIL1"])) == []
 
 
-def test_rii_fetch_and_parse_cases_xml_none(monkeypatch):
-    """_fetch_and_parse_cases skips docs when ZIP contains no XML."""
+def test_rii_iter_parsed_cases_xml_none(monkeypatch):
+    """_iter_parsed_cases skips docs when ZIP contains no XML."""
     from oldp_ingestor.providers.de.rii import RiiCaseProvider
 
     monkeypatch.setattr(RiiCaseProvider, "_get_xml_from_zip", lambda self, url: None)
 
     provider = RiiCaseProvider(request_delay=0)
-    cases = []
-    reached_limit = provider._fetch_and_parse_cases(["NOXML1"], cases)
-    assert reached_limit is False
-    assert len(cases) == 0
+    assert list(provider._iter_parsed_cases(["NOXML1"])) == []
 
 
-def test_rii_fetch_and_parse_cases_parse_error(monkeypatch):
-    """_fetch_and_parse_cases skips docs when XML parsing fails."""
+def test_rii_iter_parsed_cases_parse_error(monkeypatch):
+    """_iter_parsed_cases skips docs when XML parsing fails."""
     from oldp_ingestor.providers.de.rii import RiiCaseProvider
 
     monkeypatch.setattr(
@@ -6610,14 +6638,11 @@ def test_rii_fetch_and_parse_cases_parse_error(monkeypatch):
     )
 
     provider = RiiCaseProvider(request_delay=0)
-    cases = []
-    reached_limit = provider._fetch_and_parse_cases(["BADXML"], cases)
-    assert reached_limit is False
-    assert len(cases) == 0
+    assert list(provider._iter_parsed_cases(["BADXML"])) == []
 
 
-def test_rii_get_cases_with_dates(monkeypatch):
-    """_get_cases_with_dates uses HTTP GET with server-side date filtering."""
+def test_rii_iter_cases_with_dates(monkeypatch):
+    """_iter_cases_with_dates uses HTTP GET with server-side date filtering."""
     from oldp_ingestor.providers.de.rii import RiiCaseProvider
 
     call_count = [0]
@@ -6636,24 +6661,23 @@ def test_rii_get_cases_with_dates(monkeypatch):
 
         return FakeResp()
 
-    def mock_fetch_and_parse(self, ids, cases):
+    def mock_iter_parsed(self, ids):
         for doc_id in ids:
-            cases.append({"court_name": "BGH", "file_number": doc_id})
-        return False
+            yield {"court_name": "BGH", "file_number": doc_id}
 
     monkeypatch.setattr(RiiCaseProvider, "_get", mock_get)
-    monkeypatch.setattr(RiiCaseProvider, "_fetch_and_parse_cases", mock_fetch_and_parse)
+    monkeypatch.setattr(RiiCaseProvider, "_iter_parsed_cases", mock_iter_parsed)
 
     provider = RiiCaseProvider(
         date_from="2025-01-01", date_to="2025-06-30", request_delay=0
     )
-    cases = provider._get_cases_with_dates()
+    cases = list(provider._iter_cases_with_dates())
     assert len(cases) == 2
     assert {c["file_number"] for c in cases} == {"DOC1", "DOC2"}
 
 
-def test_rii_get_cases_with_dates_empty_first_page(monkeypatch):
-    """_get_cases_with_dates returns empty when search has no results."""
+def test_rii_iter_cases_with_dates_empty_first_page(monkeypatch):
+    """_iter_cases_with_dates returns empty when search has no results."""
     from oldp_ingestor.providers.de.rii import RiiCaseProvider
 
     def mock_get(self, url, **kwargs):
@@ -6666,12 +6690,11 @@ def test_rii_get_cases_with_dates_empty_first_page(monkeypatch):
     monkeypatch.setattr(RiiCaseProvider, "_get", mock_get)
 
     provider = RiiCaseProvider(date_from="2025-01-01", request_delay=0)
-    cases = provider._get_cases_with_dates()
-    assert cases == []
+    assert list(provider._iter_cases_with_dates()) == []
 
 
-def test_rii_get_cases_with_dates_limit(monkeypatch):
-    """_get_cases_with_dates stops when limit is reached."""
+def test_rii_iter_cases_with_dates_limit(monkeypatch):
+    """_iter_cases_with_dates stops when limit is reached."""
     from oldp_ingestor.providers.de.rii import RiiCaseProvider
 
     def mock_get(self, url, **kwargs):
@@ -6681,20 +6704,20 @@ def test_rii_get_cases_with_dates_limit(monkeypatch):
 
         return FakeResp()
 
-    def mock_fetch_and_parse(self, ids, cases):
-        cases.append({"court_name": "BGH"})
-        return True  # limit reached
+    def mock_iter_parsed(self, ids):
+        yield {"court_name": "BGH"}
 
     monkeypatch.setattr(RiiCaseProvider, "_get", mock_get)
-    monkeypatch.setattr(RiiCaseProvider, "_fetch_and_parse_cases", mock_fetch_and_parse)
+    monkeypatch.setattr(RiiCaseProvider, "_iter_parsed_cases", mock_iter_parsed)
 
+    # Every page lists DOC1 again, so only the limit ends the run.
     provider = RiiCaseProvider(date_from="2025-01-01", limit=1, request_delay=0)
-    cases = provider._get_cases_with_dates()
+    cases = list(provider.iter_cases())
     assert len(cases) == 1
 
 
-def test_rii_get_cases_with_dates_http_error(monkeypatch):
-    """_get_cases_with_dates surfaces connection errors as exceptions.
+def test_rii_iter_cases_with_dates_http_error(monkeypatch):
+    """_iter_cases_with_dates surfaces connection errors as exceptions.
 
     A blocked/unreachable search endpoint is a hard failure — swallowing it
     would advance the cron state file and mask the outage.
@@ -6711,28 +6734,98 @@ def test_rii_get_cases_with_dates_http_error(monkeypatch):
 
     provider = RiiCaseProvider(date_from="2025-01-01", request_delay=0)
     with pytest.raises(req.ConnectionError):
-        provider._get_cases_with_dates()
+        list(provider._iter_cases_with_dates())
+
+
+def test_rii_blocked_host_ends_run(monkeypatch):
+    """BlockedHostError on a ZIP download is not swallowed: the run ends."""
+    import pytest
+
+    from oldp_ingestor.providers.de.rii import RiiCaseProvider
+    from oldp_ingestor.providers.http_client import BlockedHostError
+
+    calls = []
+
+    def blocked(self, url):
+        calls.append(url)
+        raise BlockedHostError("tripped")
+
+    monkeypatch.setattr(RiiCaseProvider, "_get_xml_from_zip", blocked)
+
+    provider = RiiCaseProvider(request_delay=0)
+    with pytest.raises(BlockedHostError):
+        list(provider._iter_parsed_cases(["DOC1", "DOC2", "DOC3"]))
+    assert len(calls) == 1
+
+
+def test_rii_skips_known_zips(monkeypatch, tmp_path):
+    """ZIPs OLDP already has (DeliveredSet) are not downloaded again."""
+    from oldp_ingestor.providers.de.rii import RiiCaseProvider
+    from oldp_ingestor.providers.delivered import DeliveredSet
+
+    assert RiiCaseProvider.TRACK_DELIVERED is True
+    downloads = []
+
+    def fake_zip(self, url):
+        downloads.append(url)
+        return None
+
+    monkeypatch.setattr(RiiCaseProvider, "_get_xml_from_zip", fake_zip)
+
+    provider = RiiCaseProvider(request_delay=0)
+    provider.delivered = DeliveredSet(state_dir=str(tmp_path), provider="rii")
+    provider.delivered.add(provider._get_zip_url("KNOWN"))
+
+    list(provider._iter_parsed_cases(["KNOWN", "NEW"]))
+    assert downloads == [provider._get_zip_url("NEW")]
+    assert provider.delivered.known_count == 1
+
+
+def test_rii_iter_cases_streams(monkeypatch):
+    """iter_cases yields each case before downloading the next ZIP."""
+    from oldp_ingestor.providers.de.rii import RiiCaseProvider
+
+    downloads = []
+
+    def fake_xml(self, doc_id):
+        downloads.append(doc_id)
+        return doc_id
+
+    def fake_parse(self, xml_str, source_url=""):
+        return {"court_name": "BGH", "file_number": xml_str, "date": "2025-01-02"}
+
+    class SearchResp:
+        text = '<a href="?doc.id=DOC1&x=1">L</a><a href="?doc.id=DOC2&x=1">L</a>'
+
+    monkeypatch.setattr(RiiCaseProvider, "_get", lambda self, url, **kw: SearchResp())
+    monkeypatch.setattr(RiiCaseProvider, "_get_xml_for_doc", fake_xml)
+    monkeypatch.setattr(RiiCaseProvider, "_parse_case_from_xml", fake_parse)
+
+    provider = RiiCaseProvider(date_from="2025-01-01", request_delay=0)
+    first = next(provider.iter_cases())
+    assert first["court_name"] == "BGH"
+    assert len(downloads) == 1
 
 
 def test_rii_get_cases_dispatches_to_date_search(monkeypatch):
-    """get_cases dispatches to _get_cases_with_dates when dates are set."""
+    """get_cases dispatches to _iter_cases_with_dates when dates are set."""
     from oldp_ingestor.providers.de.rii import RiiCaseProvider
 
     dispatch_called = [None]
 
     def mock_get_cases_with_dates(self):
         dispatch_called[0] = "dates"
-        return [{"court_name": "BGH"}]
+        yield {"court_name": "BGH"}
 
     def mock_get_cases_full_fetch(self):
         dispatch_called[0] = "full"
-        return []
+        yield from ()
 
     monkeypatch.setattr(
-        RiiCaseProvider, "_get_cases_with_dates", mock_get_cases_with_dates
+        RiiCaseProvider, "_iter_cases_with_dates", mock_get_cases_with_dates
     )
     monkeypatch.setattr(
-        RiiCaseProvider, "_get_cases_full_fetch", mock_get_cases_full_fetch
+        RiiCaseProvider, "_iter_cases_full_fetch", mock_get_cases_full_fetch
     )
 
     provider = RiiCaseProvider(date_from="2025-01-01", request_delay=0)
@@ -6742,24 +6835,24 @@ def test_rii_get_cases_dispatches_to_date_search(monkeypatch):
 
 
 def test_rii_get_cases_dispatches_to_full_fetch(monkeypatch):
-    """get_cases dispatches to _get_cases_full_fetch when no dates are set."""
+    """get_cases dispatches to _iter_cases_full_fetch when no dates are set."""
     from oldp_ingestor.providers.de.rii import RiiCaseProvider
 
     dispatch_called = [None]
 
     def mock_get_cases_with_dates(self):
         dispatch_called[0] = "dates"
-        return []
+        yield from ()
 
     def mock_get_cases_full_fetch(self):
         dispatch_called[0] = "full"
-        return [{"court_name": "BGH"}]
+        yield {"court_name": "BGH"}
 
     monkeypatch.setattr(
-        RiiCaseProvider, "_get_cases_with_dates", mock_get_cases_with_dates
+        RiiCaseProvider, "_iter_cases_with_dates", mock_get_cases_with_dates
     )
     monkeypatch.setattr(
-        RiiCaseProvider, "_get_cases_full_fetch", mock_get_cases_full_fetch
+        RiiCaseProvider, "_iter_cases_full_fetch", mock_get_cases_full_fetch
     )
 
     provider = RiiCaseProvider(request_delay=0)

@@ -27,6 +27,7 @@ from lxml import etree
 
 from oldp_ingestor.providers.base import CaseProvider
 from oldp_ingestor.providers.de.ris_cases import _RIS_COURT_TYPES
+from oldp_ingestor.providers.http_client import BlockedHostError
 from oldp_ingestor.providers.playwright_client import PlaywrightBaseClient
 from oldp_ingestor.providers.scraper_common import ScraperBaseClient
 
@@ -69,19 +70,19 @@ class RiiCaseProvider(ScraperBaseClient, PlaywrightBaseClient, CaseProvider):
     For each court, paginates through search results, downloads ZIP files
     containing XML decisions, and maps XML fields to OLDP case dicts.
 
-    Supports server-side date filtering via Playwright extended search form.
-    When date_from/date_to are set, Playwright navigates to the search page,
-    clicks "Erweiterte Suche", fills ``#dateFrom``/``#dateTo`` fields
-    (DD.MM.YYYY format), and submits the form. The portal returns only
-    matching results. When no dates are set, falls back to the fast
-    HTTP-only per-court listing (no Playwright needed).
+    When date_from/date_to are set, uses the Suchportlet2 search with
+    ``dateFrom``/``dateTo`` GET parameters (server-side date filtering).
+    When no dates are set, falls back to the per-court listing. Neither
+    path needs Playwright.
+
+    Cases are yielded one at a time (:meth:`iter_cases`), ZIPs OLDP already
+    has are skipped (``TRACK_DELIVERED``), and a host that trips the circuit
+    breaker ends the run.
 
     Args:
         court: Optional single court code (e.g. "bverfg"). If None, all courts.
-        date_from: Optional start date (YYYY-MM-DD). Triggers Playwright-based
-            extended search with server-side date filtering via ``#dateFrom``.
-        date_to: Optional end date (YYYY-MM-DD). Triggers Playwright-based
-            extended search with server-side date filtering via ``#dateTo``.
+        date_from: Optional start date (YYYY-MM-DD).
+        date_to: Optional end date (YYYY-MM-DD).
         limit: Maximum number of cases to return.
         request_delay: Delay in seconds between requests.
     """
@@ -90,6 +91,11 @@ class RiiCaseProvider(ScraperBaseClient, PlaywrightBaseClient, CaseProvider):
     # months after the decision date, so the 7-day default finds almost
     # nothing (0-2 decisions per run in November 2026 out of ~70 listed).
     LOOKBACK_DAYS = 90
+
+    # Every decision needs its own ZIP download, and the 90-day window lists
+    # the same decisions on every run. Skip ZIPs OLDP already has
+    # (delivered_rii.json) instead of downloading the whole window again.
+    TRACK_DELIVERED = True
 
     SOURCE = {
         "name": "Rechtsprechung im Internet (RII)",
@@ -380,6 +386,10 @@ class RiiCaseProvider(ScraperBaseClient, PlaywrightBaseClient, CaseProvider):
         zip_url = self._get_zip_url(doc_id)
         try:
             xml_str = self._get_xml_from_zip(zip_url)
+        except BlockedHostError:
+            # The host stopped answering: end the run instead of trying the
+            # next ZIP (and the one after that) against the same host.
+            raise
         except requests.RequestException as exc:
             logger.warning("Failed to download ZIP for %s: %s", doc_id, exc)
             return None
@@ -391,16 +401,19 @@ class RiiCaseProvider(ScraperBaseClient, PlaywrightBaseClient, CaseProvider):
 
         return xml_str
 
-    def _fetch_and_parse_cases(self, ids: list[str], cases: list[dict]) -> bool:
-        """Download ZIP/XML for doc IDs and append parsed cases.
+    def _iter_parsed_cases(self, ids: list[str]):
+        """Download ZIP/XML for doc IDs and yield the parsed cases.
 
-        Applies client-side date filtering after parsing each case to avoid
-        accumulating out-of-range cases in memory. Uses the XML cache when
-        ``cache_dir`` is set so that interrupted runs can resume cheaply.
-
-        Returns True if the limit was reached.
+        Skips documents OLDP already has (``self.delivered``) and documents
+        that keep failing (``self.failure_tracker``) before any download.
+        Applies the client-side date filter after parsing. Uses the XML
+        cache when ``cache_dir`` is set so that interrupted runs can resume
+        cheaply. A :class:`BlockedHostError` propagates and ends the run.
         """
         for doc_id in ids:
+            zip_url = self._get_zip_url(doc_id)
+            if self.delivered.is_known(zip_url):
+                continue
             if self.failure_tracker.should_skip(doc_id):
                 continue
 
@@ -408,7 +421,6 @@ class RiiCaseProvider(ScraperBaseClient, PlaywrightBaseClient, CaseProvider):
             if xml_str is None:
                 continue
 
-            zip_url = self._get_zip_url(doc_id)
             try:
                 case = self._parse_case_from_xml(xml_str, source_url=zip_url)
             except Exception as exc:
@@ -419,67 +431,20 @@ class RiiCaseProvider(ScraperBaseClient, PlaywrightBaseClient, CaseProvider):
             if case is None:
                 continue
 
-            # Client-side date filter — discard immediately to save memory
             if not self._is_within_date_range(case.get("date", "")):
                 continue
 
             self.failure_tracker.record_success(doc_id)
-            cases.append(case)
+            yield case
 
-            if self.limit and len(cases) >= self.limit:
-                return True
-        return False
-
-    def _get_cases_with_dates(self) -> list[dict]:
-        """Fetch cases using Playwright extended search with date filter."""
-        cases: list[dict] = []
-
-        try:
-            # Page 1: submit the date search form via Playwright
-            ids = self._submit_date_search()
-            if not ids:
-                return cases
-
-            logger.info("Date search page 1: found %d doc IDs", len(ids))
-            if self._fetch_and_parse_cases(ids, cases):
-                return cases
-
-            # Subsequent pages via Playwright navigation
-            page = 2
-            empty_pages = 0
-            while True:
-                try:
-                    ids = self._get_date_search_page(page)
-                except Exception as exc:
-                    logger.warning("Failed date search page %d: %s", page, exc)
-                    break
-
-                if not ids:
-                    empty_pages += 1
-                    if empty_pages >= 2:
-                        break
-                    page += 1
-                    continue
-
-                empty_pages = 0
-                logger.info("Date search page %d: found %d doc IDs", page, len(ids))
-                if self._fetch_and_parse_cases(ids, cases):
-                    return cases
-                page += 1
-        finally:
-            self.close()
-
-        return cases
-
-    def _get_cases_full_fetch(self) -> list[dict]:
-        """Fetch cases per court with early-stop on date.
+    def _iter_cases_full_fetch(self):
+        """Yield cases per court with early-stop on date.
 
         The per-court listing is sorted newest-first.  When ``date_from``
         is set, pagination stops as soon as ALL dates on a page are older
         than ``date_from`` — no need to download ZIPs for cases that will
         be filtered out anyway.
         """
-        cases: list[dict] = []
         courts = [self.court] if self.court else COURTS
 
         for court_code in courts:
@@ -522,11 +487,8 @@ class RiiCaseProvider(ScraperBaseClient, PlaywrightBaseClient, CaseProvider):
                         )
                         break
 
-                if self._fetch_and_parse_cases(ids, cases):
-                    return cases
+                yield from self._iter_parsed_cases(ids)
                 page += 1
-
-        return cases
 
     def _build_search_url(self, offset: int = 0) -> str:
         """Build Suchportlet2 GET URL for the provider's own date range."""
@@ -609,14 +571,13 @@ class RiiCaseProvider(ScraperBaseClient, PlaywrightBaseClient, CaseProvider):
             raise ValueError("rii cannot count per court; use ris for --court")
         return self._count_range(date_from, date_to)
 
-    def _get_cases_with_dates(self) -> list[dict]:
-        """Fetch cases using HTTP GET with server-side date filtering.
+    def _iter_cases_with_dates(self):
+        """Yield cases using HTTP GET with server-side date filtering.
 
         The Suchportlet2 endpoint supports ``dateFrom``/``dateTo`` GET
         parameters.  Results are sorted oldest-first so pagination ends
         naturally when a page returns no results.
         """
-        cases: list[dict] = []
         offset = 0
         per_page = 26
         empty_pages = 0
@@ -645,22 +606,31 @@ class RiiCaseProvider(ScraperBaseClient, PlaywrightBaseClient, CaseProvider):
                 len(ids),
             )
 
-            if self._fetch_and_parse_cases(ids, cases):
-                return cases
+            yield from self._iter_parsed_cases(ids)
             offset += per_page
 
-        return cases
-
-    def get_cases(self) -> list[dict]:
-        """Paginate listings, download ZIP/XML for each case.
+    def iter_cases(self):
+        """Yield cases as they are fetched, so the CLI posts each right away.
 
         When ``date_from`` or ``date_to`` are set, uses the Suchportlet2
         HTTP GET endpoint with server-side date filtering (only matching
         cases are returned).  Otherwise falls back to the per-court
-        listing which returns all cases.  When ``cache_dir`` is set,
-        downloaded XMLs are persisted to disk so interrupted runs can
-        resume without re-downloading.
+        listing which returns all cases.  A run that stops early (blocked
+        host, timeout) keeps every case it already posted.  When
+        ``cache_dir`` is set, downloaded XMLs are persisted to disk so
+        interrupted runs can resume without re-downloading.
         """
         if self.date_from or self.date_to:
-            return self._get_cases_with_dates()
-        return self._get_cases_full_fetch()
+            cases = self._iter_cases_with_dates()
+        else:
+            cases = self._iter_cases_full_fetch()
+        yielded = 0
+        for case in cases:
+            yield case
+            yielded += 1
+            if self.limit and yielded >= self.limit:
+                return
+
+    def get_cases(self) -> list[dict]:
+        """Return all cases as a list (see :meth:`iter_cases`)."""
+        return list(self.iter_cases())

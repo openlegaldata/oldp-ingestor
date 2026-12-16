@@ -394,6 +394,12 @@ def cmd_cases(args):
     started_at = datetime.now(timezone.utc)
     status = "ok"
     cases_errors = 0
+    # Counted outside the try: when the provider aborts mid-run (e.g.
+    # BlockedHostError), the result still reports the cases already posted.
+    cases_created = 0
+    cases_skipped = 0
+    cases_invalid = 0
+    failed_cases: list[dict] = []
 
     try:
         sink = _make_sink(args)
@@ -409,10 +415,6 @@ def cmd_cases(args):
         )
 
         cases_found = 0
-        cases_created = 0
-        cases_skipped = 0
-        cases_invalid = 0
-        failed_cases: list[dict] = []
 
         def _flush_progress():
             logger.info(
@@ -545,14 +547,17 @@ def cmd_cases(args):
 
     except Exception:
         logger.exception("Fatal error in cases command")
+        if failed_cases and getattr(args, "results_dir", None):
+            _save_failed_cases(args.results_dir, args.provider, failed_cases)
         return _write_result_and_return(
             args,
             "cases",
             args.provider,
             started_at,
-            created=0,
-            skipped=0,
-            errors=1,
+            created=cases_created,
+            skipped=cases_skipped,
+            invalid=cases_invalid,
+            errors=cases_errors + 1,
             status="error",
         )
 

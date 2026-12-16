@@ -19,6 +19,20 @@ def _default_user_agent():
 
 
 @pytest.fixture(autouse=True)
+def _reset_host_limiter():
+    """Start each test with no per-host failure counts or pacing state.
+
+    The limiter is process-wide; an open circuit left by one test would make
+    later requests to the same host fail without being sent.
+    """
+    from oldp_ingestor.providers import http_client
+
+    http_client._LIMITER._last.clear()
+    http_client._LIMITER._fails.clear()
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _no_juris_search_retry_delay(request, monkeypatch):
     """Skip the 30s/60s pauses between juris search attempts.
 

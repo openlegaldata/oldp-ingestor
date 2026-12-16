@@ -78,6 +78,20 @@ the exponential backoff (with a minimum of 1 second).
   the entire run.
 - **Failed detail fetches** cause the case to be ingested without an abstract.
 
+## Circuit breaker
+
+When a host fails `--max-consecutive-failures` calls in a row (default 5;
+each call already retried 5 times), the client raises `BlockedHostError`.
+From then on, every request to that host fails at once with
+`BlockedHostError`, without being sent, for the rest of the process. This
+holds even when a provider catches the first error to skip one document:
+a host that stopped answering (e.g. a block on the source's side) gets no
+further retries from this run. Other hosts are unaffected. A provider that
+catches `requests.RequestException` per document must re-raise
+`BlockedHostError` so the run ends (`rii` does). The run then reports
+`status: error`, and the result file still counts the cases it posted
+before the abort.
+
 ## Per-document retry tracking
 
 Some upstreams hand us individual documents that are permanently corrupt
@@ -149,8 +163,8 @@ again next run. A provider opts in with `TRACK_DELIVERED = True` and checks
 (`OLDP_STATE_DIR`) as the `FailureTracker`, which writes
 `<state-dir>/delivered_<provider>.json`. Without a state dir it is a no-op.
 
-Wired in: `sn-ovg` (one PDF per decision) and `juris-*` (one Playwright
-page load per decision). Deleting the file makes the next run fetch the
+Wired in: `sn-ovg` (one PDF per decision), `juris-*` (one Playwright
+page load per decision) and `rii` (one ZIP per decision). Deleting the file makes the next run fetch the
 whole window once and record it again.
 
 ### Counting what a provider skips
