@@ -31,6 +31,22 @@ Each document is a ZIP archive downloaded from:
 The ZIP contains an XML file with the full decision. The XML is parsed via lxml
 with XPath queries against `//dokument/*` tags.
 
+Before downloading, the provider skips ZIPs OLDP already has
+(`TRACK_DELIVERED = True`: the ZIP URL is the case's `source_url`, recorded
+in `delivered_rii.json` when `--state-dir` is set; see
+[politeness](../../politeness.md)). Without it, every run downloads every
+ZIP of the 90-day window again (several hundred requests for a run that
+creates a handful of cases). The first run with an empty file still
+downloads the whole window and records it.
+
+Cases are yielded one at a time, so the CLI posts each case as soon as its
+ZIP is parsed. A run that stops early keeps everything it posted.
+
+If the portal stops answering, the circuit breaker trips
+(`BlockedHostError`) and the run ends instead of moving on to the next ZIP.
+On 2026-12-16 a run that kept going after the trip sent ~35 more connection
+attempts over 30 minutes to a host that was already blocking it.
+
 ## Field Mappings
 
 | XML Field | OLDP Field | Notes |

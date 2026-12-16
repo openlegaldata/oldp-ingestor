@@ -169,6 +169,10 @@ class _HostRateLimiter:
             if host in self._fails:
                 self._fails[host] = 0
 
+    def failures(self, host: str) -> int:
+        with self._lock:
+            return self._fails.get(host, 0)
+
 
 _LIMITER = _HostRateLimiter()
 
@@ -242,6 +246,20 @@ class HttpBaseClient:
             time.sleep(self.request_delay * jitter)
         _LIMITER.wait(host, self.max_rpm)
 
+    def _refuse_if_tripped(self, host: str) -> None:
+        """Raise BlockedHostError without a request once *host* has tripped.
+
+        The failure count is process-wide, so a provider that catches the
+        first BlockedHostError (e.g. to skip one document) cannot keep
+        sending retries to a host that stopped answering.
+        """
+        n = _LIMITER.failures(host)
+        if self.circuit_breaker_threshold and n >= self.circuit_breaker_threshold:
+            raise BlockedHostError(
+                f"Circuit breaker open for {host} ({n} consecutive failures); "
+                f"not sending further requests in this run."
+            )
+
     def _trip_if_blocked(self, host: str, exc: Exception) -> None:
         """Increment host failure count and raise BlockedHostError when tripped."""
         n = _LIMITER.record_failure(host)
@@ -260,6 +278,7 @@ class HttpBaseClient:
         is applied (1s, 2s, 4s, ...).
         """
         host = _host_of(url)
+        self._refuse_if_tripped(host)
         for attempt in range(MAX_RETRIES + 1):
             try:
                 self._pace(host)

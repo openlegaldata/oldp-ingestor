@@ -199,6 +199,9 @@ collection. Each item has `id` (court code) and `label` (full name), not
 - **Retry-After**: header respected when present (minimum 1s)
 - **ConnectionError**: retried with same backoff schedule
 - **Other HTTP errors**: raised immediately (not retried)
+- **Circuit breaker**: after `--max-consecutive-failures` (5) fully-failed calls to a
+  host, `BlockedHostError`; later requests to that host fail at once without being
+  sent. Providers that catch `RequestException` per document must re-raise it.
 
 ## CLI error handling
 

@@ -1280,6 +1280,64 @@ def test_cmd_cases_error_counting(monkeypatch, tmp_path):
     assert data["errors"] == 1
 
 
+def test_cmd_cases_abort_keeps_posted_counts(monkeypatch, tmp_path):
+    """A provider that aborts mid-stream (e.g. BlockedHostError) still reports
+    the cases it already posted, and saves the posts that failed."""
+    import requests
+
+    from oldp_ingestor.cli import cmd_cases
+    from oldp_ingestor.providers.dummy.dummy_cases import DummyCaseProvider
+    from oldp_ingestor.providers.http_client import BlockedHostError
+
+    case = {
+        "court_name": "BGH",
+        "file_number": "I ZR 1/21",
+        "date": "2024-01-15",
+        "content": _DUMMY_CONTENT,
+        "source_url": "https://example.org/1",
+    }
+
+    def iter_cases(self):
+        yield dict(case)
+        yield dict(case, file_number="I ZR 2/21", source_url="https://example.org/2")
+        raise BlockedHostError("host stopped answering")
+
+    monkeypatch.setattr(DummyCaseProvider, "iter_cases", iter_cases)
+
+    class Resp:
+        status_code = 400
+        text = "court_not_found"
+
+        def json(self):
+            return {"court": "not found"}
+
+    class FakeClient:
+        def post(self, path, data):
+            if data["file_number"] == "I ZR 2/21":
+                raise requests.HTTPError(response=Resp())
+            return {}
+
+    monkeypatch.setattr(
+        "oldp_ingestor.cli.OLDPClient.from_settings", lambda **kw: FakeClient()
+    )
+    rdir = tmp_path / "results"
+
+    class FakeArgs:
+        provider = "dummy"
+        path = _make_fixture_file(CASE_FIXTURES)
+        limit = None
+        verbose = False
+        results_dir = str(rdir)
+
+    assert cmd_cases(FakeArgs()) == 2
+    data = json.loads((rdir / "cases_dummy.json").read_text())
+    assert data["status"] == "error"
+    assert data["created"] == 1
+    assert data["errors"] == 2  # the failed post + the abort
+    failed = json.loads((rdir / "failed_dummy.json").read_text())
+    assert [f["case"]["file_number"] for f in failed] == ["I ZR 2/21"]
+
+
 def test_cmd_cases_no_results_dir(monkeypatch):
     """When results_dir is empty, no file is written."""
     from oldp_ingestor.cli import cmd_cases
