@@ -72,7 +72,8 @@ def test_ris_cases_uses_new_endpoints_and_german_detail(monkeypatch):
 
     def mock_get_text(self, path):
         requested.append(path)
-        assert path == "/v1/rechtsprechung/KORE1.html"
+        # No encoding in the list item: fall back to the {nr}/{nr}.html layout.
+        assert path == "/v1/rechtsprechung/KORE1/KORE1.html"
         return "<html><body><p>Entscheidungstext</p></body></html>"
 
     monkeypatch.setattr(RISBaseClient, "_get_json", mock_get_json)
@@ -88,6 +89,87 @@ def test_ris_cases_uses_new_endpoints_and_german_detail(monkeypatch):
     assert case["abstract"] == "Der Orientierungssatz."
     assert case["source_url"].endswith("/v1/rechtsprechung/KORE1.html")
     assert not any("case-law" in p for p in requested)
+
+
+def test_ris_html_path_prefers_encoding_content_url():
+    from oldp_ingestor.providers.de.ris_cases import html_path
+
+    record = {
+        "encoding": [
+            {"encodingFormat": "application/xml", "contentUrl": "/x/K.xml"},
+            {
+                "encodingFormat": "text/html",
+                "contentUrl": "/v1/rechtsprechung/K/K.html",
+            },
+        ]
+    }
+    assert html_path("K", record) == "/v1/rechtsprechung/K/K.html"
+    assert html_path("K2") == "/v1/rechtsprechung/K2/K2.html"
+    assert html_path("K3", {"encoding": None}) == "/v1/rechtsprechung/K3/K3.html"
+
+
+def test_ris_cases_fetches_html_from_encoding_and_keeps_source_url(monkeypatch):
+    """The text comes from the item's contentUrl; source_url stays stable."""
+    item = {
+        "documentNumber": "KORE2",
+        "courtName": "BGH",
+        "fileNumbers": ["5 StR 451/26"],
+        "decisionDate": "2026-09-22",
+        "encoding": [
+            {
+                "encodingFormat": "text/html",
+                "contentUrl": "/v1/rechtsprechung/KORE2/KORE2-text.html",
+            }
+        ],
+    }
+    texts: list[str] = []
+
+    def mock_get_json(self, path, **params):
+        if path == "/v1/rechtsprechung":
+            return {"member": [{"item": item}], "view": {}}
+        if path == "/v1/rechtsprechung/courts":
+            return []
+        return {}
+
+    def mock_get_text(self, path):
+        texts.append(path)
+        return "<html><body><p>Entscheidungstext</p></body></html>"
+
+    monkeypatch.setattr(RISBaseClient, "_get_json", mock_get_json)
+    monkeypatch.setattr(RISBaseClient, "_get_text", mock_get_text)
+
+    cases = RISCaseProvider(request_delay=0).get_cases()
+
+    assert texts == ["/v1/rechtsprechung/KORE2/KORE2-text.html"]
+    assert cases[0]["source_url"] == (
+        "https://testphase.rechtsinformationen.bund.de/v1/rechtsprechung/KORE2.html"
+    )
+
+
+def test_ris_cases_failed_html_counts_as_source_error(monkeypatch):
+    """A 404 on the text must not end as a clean ``ok`` run with 0 cases."""
+    list_response = {
+        "member": [
+            {"item": {"documentNumber": f"KORE{i}", "decisionDate": "2026-12-01"}}
+            for i in range(3)
+        ],
+        "view": {},
+    }
+
+    def mock_get_json(self, path, **params):
+        if path == "/v1/rechtsprechung":
+            return list_response
+        return {}
+
+    def mock_get_text(self, path):
+        raise requests.HTTPError("404 Client Error: Not Found")
+
+    monkeypatch.setattr(RISBaseClient, "_get_json", mock_get_json)
+    monkeypatch.setattr(RISBaseClient, "_get_text", mock_get_text)
+
+    provider = RISCaseProvider(request_delay=0)
+    assert provider.get_cases() == []
+    assert provider.source_errors == 3
 
 
 @pytest.mark.parametrize(
