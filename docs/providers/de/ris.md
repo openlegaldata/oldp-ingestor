@@ -139,11 +139,18 @@ The ingestor uses the first non-empty field as the case abstract.
 ### Case HTML
 
 ```
-GET /v1/rechtsprechung/{documentNumber}.html
+GET /v1/rechtsprechung/{documentNumber}/{documentNumber}.html
 ```
 
 Returns the full HTML decision text.  The ingestor extracts the `<body>`
-content.
+content.  It takes the path from the `text/html` entry of the item's
+`encoding` list (`contentUrl`) and falls back to the path above.  The former
+`GET /v1/rechtsprechung/{documentNumber}.html` returns 404 since 2026-12-17.
+
+A failed download skips the case and counts as a source error, so the run
+ends `partial`.  The case's `source_url` keeps the original
+`…/v1/rechtsprechung/{documentNumber}.html` form: cases already in OLDP carry
+it, and a different URL would make the same decision look like a new source.
 
 ### Court list
 

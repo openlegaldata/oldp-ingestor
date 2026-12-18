@@ -75,7 +75,8 @@ the exponential backoff (with a minimum of 1 second).
 - **Other HTTP errors** (4xx, 5xx) are raised immediately — the provider or CLI
   handles them (skip and log).
 - **Failed HTML fetches** for individual cases cause the case to be skipped, not
-  the entire run.
+  the entire run. RIS case law counts each one as a source error, so a run in
+  which every text download fails ends `partial` instead of `ok` with 0 cases.
 - **Failed detail fetches** cause the case to be ingested without an abstract.
 
 ## Circuit breaker

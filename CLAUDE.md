@@ -136,7 +136,7 @@ select the output target (`api` default, `json-file` for local export).
 | `GET /v1/legislation/eli/...` | Expression detail (articles + encoding URLs) |
 | `GET /v1/rechtsprechung?size=300&pageIndex=0` | Hydra collection of case law (paginated) |
 | `GET /v1/rechtsprechung/{documentNumber}` | Case detail (abstract fields, German names) |
-| `GET /v1/rechtsprechung/{documentNumber}.html` | Full HTML decision text |
+| `GET /v1/rechtsprechung/{documentNumber}/{documentNumber}.html` | Full HTML decision text (path from the item's `encoding[].contentUrl`; the old `/{documentNumber}.html` is 404 since 2026-12) |
 | `GET /v1/rechtsprechung/courts` | **Plain JSON list** (NOT hydra) of `{id, label, count}` |
 
 The former `/v1/case-law…` paths return **410 Gone** since 2026-10 (renamed
@@ -208,7 +208,7 @@ collection. Each item has `id` (court code) and `label` (full name), not
 - **409 Conflict** from OLDP: logged as "already exists", skipped
 - **Other HTTP errors** (e.g. court_not_found 400): logged with detail, case saved to `results/failed_<provider>.json`
 - **Failed cases saved**: When `--results-dir` is set and cases fail at the API POST step, they are saved to a JSON file for later replay via `oldp-ingestor replay --input results/failed_<provider>.json`
-- **Failed HTML fetch** for individual cases: case skipped
+- **Failed HTML fetch** for individual cases: case skipped (RIS counts it as a source error → `partial`)
 - **Failed detail fetch**: case ingested without abstract
 - **Source errors**: a provider that could not list/fetch its upstream at all
   (e.g. search endpoint 500, juris SPA timeout after all retries) reports it via

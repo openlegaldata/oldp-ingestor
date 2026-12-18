@@ -34,6 +34,38 @@ logger = logging.getLogger(__name__)
 #: Base path of all case-law endpoints (list, detail, ``.html``, ``courts``).
 CASE_LAW_PATH = "/v1/rechtsprechung"
 
+
+def html_path(document_number: str, record: dict | None = None) -> str:
+    """API path of a decision's HTML rendering.
+
+    Uses the ``text/html`` ``contentUrl`` from the record's ``encoding`` list
+    (list items and the detail payload both carry it). Without one, falls back
+    to ``/v1/rechtsprechung/{nr}/{nr}.html``, the layout RIS serves since
+    2026-12; the former ``/v1/rechtsprechung/{nr}.html`` now returns 404.
+
+    Args:
+        document_number: The RIS document number.
+        record: List item or detail payload of the decision, if at hand.
+
+    Returns:
+        Path relative to the API base URL.
+    """
+    for enc in (record or {}).get("encoding") or []:
+        if enc.get("encodingFormat") == "text/html" and enc.get("contentUrl"):
+            return enc["contentUrl"]
+    return f"{CASE_LAW_PATH}/{document_number}/{document_number}.html"
+
+
+def case_source_url(base_url: str, document_number: str) -> str:
+    """Stable ``source_url`` of a RIS decision in OLDP.
+
+    Kept in the original ``/v1/rechtsprechung/{nr}.html`` form even though RIS
+    moved the HTML: cases already in OLDP carry this URL, and changing it would
+    make the same decision look like a different source.
+    """
+    return f"{base_url}{CASE_LAW_PATH}/{document_number}.html"
+
+
 # RIS lists some decisions before their text is published: the HTML body
 # then holds only the ``<h1 id="title">`` heading ("BAG, Urteil vom
 # 5. August 2026 - 7 AZR 288/24"), with norms and lower courts in the
@@ -249,17 +281,25 @@ class RISCaseProvider(LookupMixin, RISBaseClient, CaseProvider):
                 self._court_labels = {}
         return self._court_labels.get(court_code, court_code)
 
-    def _fetch_case_html(self, document_number: str) -> str | None:
+    def _fetch_case_html(
+        self, document_number: str, record: dict | None = None
+    ) -> str | None:
         """Fetch HTML content for a case decision.
+
+        A failed download is recorded as a source error, so a run in which
+        RIS stops serving the HTML ends ``partial`` instead of a clean ``ok``
+        with zero cases.
 
         Args:
             document_number: The RIS document number.
+            record: List item or detail payload, for its HTML ``contentUrl``
+                (see :func:`html_path`).
 
         Returns:
             Extracted body HTML, or ``None`` on failure.
         """
         try:
-            html = self._get_text(f"{CASE_LAW_PATH}/{document_number}.html")
+            html = self._get_text(html_path(document_number, record))
             body = extract_body(html)
             if len(body) < MIN_CONTENT_LENGTH:
                 logger.debug(
@@ -276,7 +316,12 @@ class RISCaseProvider(LookupMixin, RISBaseClient, CaseProvider):
                 return None
             return body
         except requests.RequestException as exc:
-            logger.warning("Failed to fetch HTML for case %s: %s", document_number, exc)
+            self.record_source_error(
+                "Failed to fetch HTML for case %s: %s",
+                document_number,
+                exc,
+                logger=logger,
+            )
             return None
 
     def _fetch_case_detail(self, document_number: str) -> dict | None:
@@ -424,7 +469,7 @@ class RISCaseProvider(LookupMixin, RISBaseClient, CaseProvider):
                     continue
 
                 # Fetch HTML content
-                content = self._fetch_case_html(document_number)
+                content = self._fetch_case_html(document_number, item)
                 if content is None:
                     continue
 
@@ -438,8 +483,12 @@ class RISCaseProvider(LookupMixin, RISBaseClient, CaseProvider):
                     item = dict(item)  # avoid mutating original
                     item["courtName"] = self._resolve_court_name(court_code)
 
-                source_url = f"{self.base_url}{CASE_LAW_PATH}/{document_number}.html"
-                case = self._map_case(item, content, abstract, source_url=source_url)
+                case = self._map_case(
+                    item,
+                    content,
+                    abstract,
+                    source_url=case_source_url(self.base_url, document_number),
+                )
                 cases.append(case)
 
                 if self.limit and len(cases) >= self.limit:
@@ -549,10 +598,10 @@ class RISCaseProvider(LookupMixin, RISBaseClient, CaseProvider):
         broken document that the caller should treat as ``not_found``
         rather than retrying.
         """
-        content = self._fetch_case_html(doc_id)
+        detail = self._fetch_case_detail(doc_id) or {}
+        content = self._fetch_case_html(doc_id, detail)
         if content is None:
             return None
-        detail = self._fetch_case_detail(doc_id) or {}
 
         # Compose a search-item-shaped dict for _map_case from the detail
         # payload. The ``/v1/rechtsprechung`` detail uses German field names
@@ -573,5 +622,6 @@ class RISCaseProvider(LookupMixin, RISBaseClient, CaseProvider):
             "headline": _first("headline", "kurztitel") or "",
         }
         abstract = self._build_abstract(detail) if detail else None
-        source_url = f"{self.base_url}{CASE_LAW_PATH}/{doc_id}.html"
-        return self._map_case(item, content, abstract, source_url=source_url)
+        return self._map_case(
+            item, content, abstract, source_url=case_source_url(self.base_url, doc_id)
+        )
