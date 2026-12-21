@@ -24,8 +24,49 @@ court records themselves.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from typing import ClassVar
+
+# Dashes and spaces that sources and citations use interchangeably
+# ("C‑131/12" with a non-breaking hyphen, "VI\xa0ZR 127/22").
+_FILE_NUMBER_CHARS = str.maketrans(
+    {
+        "\u2010": "-",
+        "\u2011": "-",
+        "\u2012": "-",
+        "\u2013": "-",
+        "\u2212": "-",
+        "\xa0": " ",
+        "\u202f": " ",
+    }
+)
+_FILE_NUMBER_LIST_SEP = re.compile(r"\s*(?:[,;]|\bund\b)\s*")
+
+
+def normalise_file_number(file_number: str) -> str:
+    """Normalise an Aktenzeichen for exact-match comparison.
+
+    Collapses whitespace, lower-cases and maps typographic dashes and
+    non-breaking spaces to their ASCII form, so ``"VI  ZR 127/22"`` and
+    ``"vi zr 127/22"`` compare equal. Nothing else is touched: a lookup
+    must not match ``"1 A 1/25"`` when ``"11 A 1/25"`` was asked for.
+    """
+    return " ".join((file_number or "").translate(_FILE_NUMBER_CHARS).split()).lower()
+
+
+def file_number_matches(target: str, listed: str) -> bool:
+    """Whether *listed* names the file number *target*.
+
+    *listed* is what a source shows for one decision. It can hold several
+    file numbers (``"4 A 1/25, 4 A 2/25"`` for joined proceedings), and
+    the decision then matches each of them.
+    """
+    want = normalise_file_number(target)
+    if not want:
+        return False
+    have = normalise_file_number(listed)
+    return have == want or want in _FILE_NUMBER_LIST_SEP.split(have)
 
 
 @dataclass(frozen=True)
@@ -130,6 +171,27 @@ class LookupMixin:
         (rare — should usually raise instead).
         """
         raise NotImplementedError
+
+    def lookup_source_url(self, doc_id: str) -> str | None:
+        """``source_url`` of the case :meth:`lookup_fetch` returns for *doc_id*.
+
+        Must not send a request. Batch lookups compare it with the
+        delivered state (``delivered_<provider>.json``) to skip documents
+        OLDP already holds before downloading them. ``None`` (the default)
+        means the URL is only known after the fetch.
+        """
+        return None
+
+    # A portal whose result list carries the metadata (file number, date,
+    # type) and whose document is a bare PDF cannot rebuild the case from a
+    # document id alone. Such providers keep the listing entry of every
+    # candidate, so a fetch in the same process needs no second search.
+
+    def _remember_lookup_entry(self, doc_id: str, entry: dict) -> None:
+        self.__dict__.setdefault("_lookup_entry_cache", {})[doc_id] = entry
+
+    def _recall_lookup_entry(self, doc_id: str) -> dict | None:
+        return self.__dict__.get("_lookup_entry_cache", {}).get(doc_id)
 
 
 def filter_courts(all_courts: list[dict], cap: LookupCapability) -> list[dict]:

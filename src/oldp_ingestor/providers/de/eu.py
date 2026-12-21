@@ -12,6 +12,7 @@ primary source, with CELLAR (publications.europa.eu/resource/celex/) as
 fallback. The SPARQL endpoint is public and requires no authentication.
 """
 
+import datetime
 import logging
 import re
 from urllib.parse import urljoin
@@ -21,6 +22,11 @@ import requests
 from lxml import etree
 
 from oldp_ingestor.providers.base import CaseProvider
+from oldp_ingestor.providers.lookup import (
+    LookupCapability,
+    LookupMixin,
+    normalise_file_number,
+)
 from oldp_ingestor.providers.scraper_common import ScraperBaseClient
 
 logger = logging.getLogger(__name__)
@@ -82,8 +88,17 @@ _ECLI_COURT_NAMES = {
 # Unicode non-breaking hyphen (U+2011) used in EUR-Lex file numbers
 _UNICODE_DASH = chr(8209)
 
+# Lookup input. A case number, optionally with the court letter and a
+# trailing procedure suffix ("C-131/12", "T-123/15", "309/85",
+# "C-660/17 P"); an ECLI ("ECLI:EU:C:2014:317"); a sector-6 CELEX id.
+_CASE_NUMBER_RE = re.compile(
+    r"^(?:(?P<court>[ctf])-)?(?P<number>\d{1,4})/(?P<year>\d{2})\b"
+)
+_EU_ECLI_RE = re.compile(r"^ECLI:EU:[A-Z]:\d{4}:\d+$")
+_CELEX_ID_RE = re.compile(r"^6\d{4}[A-Z]{2}\d{4}(?:\(\d+\))?$")
 
-class EuCaseProvider(ScraperBaseClient, CaseProvider):
+
+class EuCaseProvider(LookupMixin, ScraperBaseClient, CaseProvider):
     """Fetches case law from EUR-Lex (European Court of Justice).
 
     Uses the CELLAR SPARQL endpoint for ECLI search and EUR-Lex HTML
@@ -118,6 +133,12 @@ class EuCaseProvider(ScraperBaseClient, CaseProvider):
     COVERAGE_NOTE = (
         "distinct ECLIs in CELLAR by document date (all languages; OLDP only "
         "keeps those with German text)"
+    )
+
+    LOOKUP_CAPABILITY = LookupCapability(
+        keys=("file_number", "ecli"),
+        court_filter={"state_ids": [19]},
+        cost="medium",
     )
 
     def __init__(
@@ -259,23 +280,10 @@ OFFSET {offset}"""
         if self.limit and len(results) > self.limit:
             results = results[: self.limit]
 
-        # Deduplicate by ECLI — SPARQL can return duplicate ECLIs with
-        # _RES suffix CELEX variants (e.g. 62024CJ0008 and 62024CJ0008_RES).
-        # Prefer the CELEX without _RES suffix.
-        seen_eclis: dict[str, dict] = {}
-        for item in results:
-            ecli = item["ecli"]
-            if ecli not in seen_eclis:
-                seen_eclis[ecli] = item
-            elif "_RES" in seen_eclis[ecli].get("celex", "") and "_RES" not in item.get(
-                "celex", ""
-            ):
-                seen_eclis[ecli] = item
-        if len(seen_eclis) < len(results):
-            logger.info("Deduplicated %d -> %d ECLIs", len(results), len(seen_eclis))
-        results = list(seen_eclis.values())
-
-        return results
+        deduped = _dedupe_by_ecli(results)
+        if len(deduped) < len(results):
+            logger.info("Deduplicated %d -> %d ECLIs", len(results), len(deduped))
+        return deduped
 
     def _try_fetch_html(self, url: str, celex: str) -> tuple[str | None, bool]:
         """Try to fetch and parse HTML content from a URL.
@@ -414,7 +422,6 @@ OFFSET {offset}"""
         for item in search_results:
             ecli = item["ecli"]
             celex = item["celex"]
-            date = item["date"]
 
             if not celex:
                 logger.warning("No CELEX for %s, skipping", ecli)
@@ -441,25 +448,11 @@ OFFSET {offset}"""
                 )
                 continue
 
-            file_number = _extract_file_number_from_celex(celex)
-            if not file_number:
+            case = _build_case(item, content, source_url)
+            if case is None:
                 logger.warning("Skipping %s: no case number in CELEX %s", ecli, celex)
                 self.failure_tracker.record_failure(celex, "no case number in CELEX")
                 continue
-            case_type = _get_case_type_from_celex(celex)
-            court_name = _get_court_name_from_ecli(ecli)
-
-            case: dict = {
-                "court_name": court_name,
-                "file_number": file_number,
-                "date": date,
-                "content": content,
-                "ecli": ecli,
-                "source_url": source_url,
-            }
-
-            if case_type:
-                case["type"] = case_type
 
             self.failure_tracker.record_success(celex)
             cases.append(case)
@@ -469,14 +462,179 @@ OFFSET {offset}"""
 
         return cases
 
+    # ------------------------------------------------------------------
+    # Targeted citation-based lookup (LookupMixin)
+    # ------------------------------------------------------------------
 
-def _sparql_query(select: str, date_from: str | None, date_to: str | None) -> str:
+    def _lookup_items(self, sparql_filter: str) -> list[dict]:
+        """Run the listing query with one extra ``FILTER``; ECLI-deduped."""
+        data = self._sparql_select(
+            _sparql_query(
+                "SELECT DISTINCT ?ecli ?date ?celex", None, None, sparql_filter
+            )
+        )
+        return _dedupe_by_ecli(
+            [
+                {
+                    "ecli": b["ecli"]["value"],
+                    "date": b.get("date", {}).get("value", ""),
+                    "celex": re.sub(r"_RES$", "", b.get("celex", {}).get("value", "")),
+                }
+                for b in data.get("results", {}).get("bindings", [])
+                if "ecli" in b
+            ]
+        )
+
+    def lookup_search(
+        self,
+        file_number: str | None = None,
+        ecli: str | None = None,
+        court_hint: str | None = None,
+        date: str | None = None,
+        limit: int = 10,
+    ) -> list[dict]:
+        """Look up EU court documents by case number or ECLI (one SPARQL query).
+
+        A case number (``C-131/12``) finds every document of that case that
+        has an ECLI: the judgment or order and the Advocate General's
+        opinion, told apart by ``type`` and ``date``. A procedure suffix
+        (``C-660/17 P``) is ignored, because CELEX ids do not carry it.
+        """
+        if ecli:
+            if not _EU_ECLI_RE.match(ecli):
+                raise ValueError(f"Not an EU ECLI (ECLI:EU:C:2014:317): {ecli!r}")
+            items = self._lookup_items(f'FILTER(STR(?ecli) = "{ecli}")')
+            wanted = None
+        elif file_number:
+            wanted, pattern = _celex_pattern(file_number)
+            items = self._lookup_items(f'FILTER(REGEX(STR(?celex), "{pattern}"))')
+        else:
+            raise ValueError("EUR-Lex lookup requires file_number or ecli")
+
+        candidates: list[dict] = []
+        for item in sorted(items, key=lambda i: i["date"]):
+            celex = item["celex"]
+            listed = _extract_file_number_from_celex(celex)
+            if not listed or (wanted and normalise_file_number(listed) != wanted):
+                continue
+            self._remember_lookup_entry(celex, item)
+            case_type = _get_case_type_from_celex(celex)
+            court_name = _get_court_name_from_ecli(item["ecli"])
+            candidates.append(
+                {
+                    "doc_id": celex,
+                    "court_name": court_name,
+                    "file_number": listed,
+                    "date": item["date"],
+                    "ecli": item["ecli"],
+                    "type": case_type,
+                    "snippet": f"{court_name}, {case_type} vom {item['date']}"[:200],
+                }
+            )
+        return candidates[:limit]
+
+    def lookup_source_url(self, doc_id: str) -> str | None:
+        return f"{EURLEX_BASE_URL}/legal-content/DE/TXT/HTML/?uri=CELEX:{doc_id}"
+
+    def lookup_fetch(self, doc_id: str) -> dict | None:
+        """Fetch a document by CELEX id (the id of a search candidate).
+
+        Uses the ECLI and date kept by :meth:`lookup_search`; in a new
+        process one SPARQL query gets them again. Then the German HTML
+        (EUR-Lex, else CELLAR).
+        """
+        item = self._recall_lookup_entry(doc_id)
+        if item is None:
+            if not _CELEX_ID_RE.match(doc_id):
+                raise ValueError(f"Not a case-law CELEX id: {doc_id!r}")
+            items = self._lookup_items(f'FILTER(STR(?celex) = "{doc_id}")')
+            if not items:
+                return None
+            item = items[0]
+        fetched, _permanent = self._fetch_case_content(item["celex"])
+        if fetched is None:
+            return None
+        content, source_url = fetched
+        if len(content) < EURLEX_MIN_CONTENT_LEN:
+            return None
+        return _build_case(item, content, source_url)
+
+
+def _build_case(item: dict, content: str, source_url: str) -> dict | None:
+    """Case dict for one SPARQL item (``ecli``, ``date``, ``celex``).
+
+    ``None`` if the CELEX id holds no case number.
+    """
+    celex = item["celex"]
+    file_number = _extract_file_number_from_celex(celex)
+    if not file_number:
+        return None
+    case: dict = {
+        "court_name": _get_court_name_from_ecli(item["ecli"]),
+        "file_number": file_number,
+        "date": item["date"],
+        "content": content,
+        "ecli": item["ecli"],
+        "source_url": source_url,
+    }
+    case_type = _get_case_type_from_celex(celex)
+    if case_type:
+        case["type"] = case_type
+    return case
+
+
+def _dedupe_by_ecli(results: list[dict]) -> list[dict]:
+    """One item per ECLI.
+
+    SPARQL can return an ECLI twice, with and without the ``_RES`` CELEX
+    suffix (``62024CJ0008`` and ``62024CJ0008_RES``); the one without is
+    kept.
+    """
+    seen_eclis: dict[str, dict] = {}
+    for item in results:
+        ecli = item["ecli"]
+        if ecli not in seen_eclis:
+            seen_eclis[ecli] = item
+        elif "_RES" in seen_eclis[ecli].get("celex", "") and "_RES" not in item.get(
+            "celex", ""
+        ):
+            seen_eclis[ecli] = item
+    return list(seen_eclis.values())
+
+
+def _celex_pattern(file_number: str) -> tuple[str, str]:
+    """Normalised case number and CELEX regex for a cited EU case number.
+
+    ``"C-131/12"`` -> ``("c-131/12", "^62012C[A-Z]0131")``. The two-digit
+    year is the year the case was lodged; anything later than next year
+    is read as 19xx. A number without a court letter (``309/85``, used
+    before 1989 and for opinion procedures) is searched at the Court of
+    Justice.
+
+    Raises:
+        ValueError: *file_number* is not an EU case number.
+    """
+    normalised = normalise_file_number(file_number)
+    match = _CASE_NUMBER_RE.match(normalised)
+    if not match:
+        raise ValueError(f"Not an EU case number (C-131/12): {file_number!r}")
+    year = int(match.group("year"))
+    year += 1900 if year > (datetime.date.today().year + 1) % 100 else 2000
+    court = (match.group("court") or "c").upper()
+    number = int(match.group("number"))
+    return match.group(0), f"^6{year}{court}[A-Z]{number:04d}"
+
+
+def _sparql_query(
+    select: str, date_from: str | None, date_to: str | None, extra_filter: str = ""
+) -> str:
     """SPARQL *select* over sector-6 works (ECLI, date, CELEX) in a date range.
 
     Shared by the paginated listing and the coverage count so both see the
     same set of decisions. Either date may be empty/``None`` (open end).
+    *extra_filter* is a further ``FILTER(...)`` clause (lookups).
     """
-    filters = []
+    filters = [extra_filter] if extra_filter else []
     if date_from:
         filters.append(f'FILTER(?date >= "{date_from}"^^xsd:date)')
     if date_to:

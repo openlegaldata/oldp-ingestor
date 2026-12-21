@@ -16,9 +16,15 @@ import re
 
 import lxml.html
 import requests
+from lxml import etree
 from lxml.cssselect import CSSSelector
 
 from oldp_ingestor.providers.base import CaseProvider
+from oldp_ingestor.providers.lookup import (
+    LookupCapability,
+    LookupMixin,
+    file_number_matches,
+)
 from oldp_ingestor.providers.scraper_common import ScraperBaseClient
 
 logger = logging.getLogger(__name__)
@@ -64,7 +70,7 @@ HB_OLDP_SLUGS = {
 }
 
 
-class BremenCaseProvider(ScraperBaseClient, CaseProvider):
+class BremenCaseProvider(LookupMixin, ScraperBaseClient, CaseProvider):
     """Fetches case law from Bremen court portals.
 
     All five Bremen court portals use identical SixCMS HTML structure.
@@ -92,6 +98,15 @@ class BremenCaseProvider(ScraperBaseClient, CaseProvider):
     COVERAGE_COURT_FILTER = {"slugs": list(HB_OLDP_SLUGS.values())}
     COVERAGE_NOTE = "listing rows filtered by data-date (portals have no date search)"
 
+    # No search upstream: a lookup walks the listing of the court(s) (100
+    # rows per request) and matches locally. The rows are cached, so a
+    # batch walks each listing once.
+    LOOKUP_CAPABILITY = LookupCapability(
+        keys=("file_number", "court"),
+        court_filter={"slugs": list(HB_OLDP_SLUGS.values())},
+        cost="medium",
+    )
+
     @classmethod
     def coverage_court_filter_for(cls, court: str) -> dict | None:
         """``--court ovg`` (a key of COURTS) counts that court's OLDP slug."""
@@ -114,6 +129,7 @@ class BremenCaseProvider(ScraperBaseClient, CaseProvider):
         self.date_to = date_to or ""
         self.limit = limit
         self._listing_dates_cache: dict[str, list[str]] = {}
+        self._listing_rows_cache: dict[str, list[dict]] = {}
 
     def _get_courts(self) -> list[dict]:
         """Return list of court configs to scrape."""
@@ -148,16 +164,14 @@ class BremenCaseProvider(ScraperBaseClient, CaseProvider):
                 logger.warning("Failed to parse row: %s", exc)
         return cases
 
-    def _parse_row(self, row, court_cfg: dict) -> dict | None:
-        """Parse a single <tr class="search-result"> row."""
-        date = row.get("data-date", "")
+    def _parse_row_meta(self, row, court_cfg: dict) -> dict | None:
+        """Read one ``<tr class="search-result">`` row, without any request.
 
-        # Client-side date filtering
-        if self.date_from and date < self.date_from:
-            return None
-        if self.date_to and date > self.date_to:
-            return None
-
+        Returns the case fields the row carries (``court_name``,
+        ``file_number``, ``date``, optional ``type`` and ``title``) plus
+        ``pdf_link`` and ``detail_href`` (either may be ``None``), or
+        ``None`` for a row without a file number.
+        """
         tds = row.findall("td")
         if len(tds) < 2:
             return None
@@ -166,8 +180,6 @@ class BremenCaseProvider(ScraperBaseClient, CaseProvider):
         # Fields are separated by <br> tags; text_content() loses them.
         # Serialize inner HTML and split on <br> to get fields.
         left_td = tds[0]
-        from lxml import etree
-
         left_html = etree.tostring(left_td, encoding="unicode", method="html")
         # Split on <br>, strip tags and whitespace
         parts = re.split(r"<br\s*/?>", left_html, flags=re.IGNORECASE)
@@ -196,21 +208,28 @@ class BremenCaseProvider(ScraperBaseClient, CaseProvider):
         if not file_number:
             return None
 
-        case: dict = {
+        meta: dict = {
             "court_name": court_cfg["court_name"],
             "file_number": file_number,
-            "date": date,
+            "date": row.get("data-date", ""),
+            "pdf_link": pdf_link,
+            "detail_href": detail_href,
         }
-
         if case_type and case_type in ("Urteil", "Beschluss", "Sonstiges"):
-            case["type"] = case_type
+            meta["type"] = case_type
         if title:
-            case["title"] = title
+            meta["title"] = title
+        return meta
+
+    def _complete_case(self, meta: dict, court_cfg: dict) -> dict | None:
+        """Download the PDF (and the Leitsatz) of a row and build the case."""
+        case = {k: v for k, v in meta.items() if k not in ("pdf_link", "detail_href")}
+        file_number = case["file_number"]
 
         # Fetch PDF content. source_url points to the PDF itself — that's
         # the canonical artifact content was extracted from.
-        if pdf_link:
-            pdf_url = f"{court_cfg['base_url']}{pdf_link}"
+        if meta["pdf_link"]:
+            pdf_url = f"{court_cfg['base_url']}{meta['pdf_link']}"
             try:
                 content = self._extract_text_from_pdf(pdf_url)
                 if content and len(content) >= 10:
@@ -224,15 +243,32 @@ class BremenCaseProvider(ScraperBaseClient, CaseProvider):
             return None
 
         # Optionally fetch detail page for full abstract
-        if detail_href:
+        if meta["detail_href"]:
             try:
-                abstract = self._fetch_abstract(court_cfg["base_url"], detail_href)
+                abstract = self._fetch_abstract(
+                    court_cfg["base_url"], meta["detail_href"]
+                )
                 if abstract:
                     case["abstract"] = abstract
             except Exception as exc:
                 logger.debug("Failed to fetch detail for %s: %s", file_number, exc)
 
         return case
+
+    def _parse_row(self, row, court_cfg: dict) -> dict | None:
+        """Parse a single <tr class="search-result"> row into a case."""
+        date = row.get("data-date", "")
+
+        # Client-side date filtering
+        if self.date_from and date < self.date_from:
+            return None
+        if self.date_to and date > self.date_to:
+            return None
+
+        meta = self._parse_row_meta(row, court_cfg)
+        if meta is None:
+            return None
+        return self._complete_case(meta, court_cfg)
 
     def _fetch_abstract(self, base_url: str, detail_href: str) -> str | None:
         """Fetch detail page and extract Leitsatz."""
@@ -323,3 +359,104 @@ class BremenCaseProvider(ScraperBaseClient, CaseProvider):
                 logger.warning("Failed to fetch listing: %s", exc)
 
         return cases
+
+    # ------------------------------------------------------------------
+    # Targeted citation-based lookup (LookupMixin)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _court_key(court_hint: str | None) -> str | None:
+        """Map a court hint to a key of COURTS, or ``None``.
+
+        Accepts the key (``ovg``), the OLDP slug (``ovghb``) and the court
+        name used by this provider.
+        """
+        hint = (court_hint or "").strip().lower()
+        if not hint:
+            return None
+        for key, cfg in COURTS.items():
+            if hint in (key, HB_OLDP_SLUGS[key], cfg["court_name"].lower()):
+                return key
+        return None
+
+    def _listing_rows(self, court_cfg: dict) -> list[dict]:
+        """Metadata of every listed decision of one court (cached)."""
+        key = court_cfg["base_url"]
+        if key not in self._listing_rows_cache:
+            self.base_url = key
+            metas = []
+            for _tree, rows in self._iter_listing_pages(court_cfg):
+                for row in rows:
+                    meta = self._parse_row_meta(row, court_cfg)
+                    if meta and meta["pdf_link"]:
+                        metas.append(meta)
+            self._listing_rows_cache[key] = metas
+        return self._listing_rows_cache[key]
+
+    def lookup_search(
+        self,
+        file_number: str | None = None,
+        ecli: str | None = None,
+        court_hint: str | None = None,
+        date: str | None = None,
+        limit: int = 10,
+    ) -> list[dict]:
+        """Look up a Bremen decision by Aktenzeichen.
+
+        The portals have no search, so the listing is walked (one or two
+        requests per court) and matched locally. ``court_hint`` (``ovg``,
+        the OLDP slug ``ovghb`` or the court name) limits it to one
+        portal; without it all five are walked.
+        """
+        if not file_number:
+            raise ValueError("Bremen lookup requires file_number (ecli not supported)")
+
+        key = self._court_key(court_hint)
+        courts = [COURTS[key]] if key else list(COURTS.values())
+
+        candidates: list[dict] = []
+        for court_cfg in courts:
+            for meta in self._listing_rows(court_cfg):
+                if not file_number_matches(file_number, meta["file_number"]):
+                    continue
+                doc_id = f"{court_cfg['base_url']}{meta['pdf_link']}"
+                self._remember_lookup_entry(doc_id, meta)
+                candidates.append(
+                    {
+                        "doc_id": doc_id,
+                        "court_name": meta["court_name"],
+                        "file_number": meta["file_number"],
+                        "date": meta["date"],
+                        "ecli": "",
+                        "type": meta.get("type", ""),
+                        "snippet": meta.get("title", "")[:200],
+                    }
+                )
+        return candidates[:limit]
+
+    def lookup_source_url(self, doc_id: str) -> str | None:
+        return doc_id
+
+    def lookup_fetch(self, doc_id: str) -> dict | None:
+        """Fetch a decision by its PDF URL (the id of a search candidate).
+
+        Uses the listing row kept by :meth:`lookup_search`; in a new
+        process the court's listing is walked again to find the row.
+        """
+        court_cfg = next(
+            (cfg for cfg in COURTS.values() if doc_id.startswith(cfg["base_url"])),
+            None,
+        )
+        if court_cfg is None:
+            raise ValueError(f"Not a Bremen document id: {doc_id!r}")
+        meta = self._recall_lookup_entry(doc_id)
+        if meta is None:
+            pdf_link = doc_id[len(court_cfg["base_url"]) :]
+            meta = next(
+                (m for m in self._listing_rows(court_cfg) if m["pdf_link"] == pdf_link),
+                None,
+            )
+            if meta is None:
+                return None
+        self.base_url = court_cfg["base_url"]
+        return self._complete_case(meta, court_cfg)

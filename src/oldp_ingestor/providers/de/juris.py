@@ -26,7 +26,11 @@ import lxml.html
 from lxml.cssselect import CSSSelector
 
 from oldp_ingestor.providers.base import CaseProvider
-from oldp_ingestor.providers.lookup import LookupCapability, LookupMixin
+from oldp_ingestor.providers.lookup import (
+    LookupCapability,
+    LookupMixin,
+    normalise_file_number,
+)
 from oldp_ingestor.providers.playwright_client import PlaywrightBaseClient
 
 logger = logging.getLogger(__name__)
@@ -838,7 +842,7 @@ class JurisCaseProvider(LookupMixin, PlaywrightBaseClient, CaseProvider):
 
     @staticmethod
     def _normalise_az(az: str) -> str:
-        return " ".join(az.split()).lower()
+        return normalise_file_number(az)
 
     def _parse_listing_entries(self, html: str) -> list[dict]:
         """Extract ``{doc_id, date, court, file_number, type}`` per result.
@@ -1020,6 +1024,9 @@ class JurisCaseProvider(LookupMixin, PlaywrightBaseClient, CaseProvider):
                 f"{info.get('file_number', '')}"
             )[:200],
         }
+
+    def lookup_source_url(self, doc_id: str) -> str | None:
+        return self._case_detail_url(doc_id)
 
     def lookup_fetch(self, doc_id: str) -> dict | None:
         """Fetch a full juris decision by SPA document id.

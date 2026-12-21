@@ -158,10 +158,17 @@ oldp-ingestor lookup fetch --provider ris --doc-id KORE615402026
 
 # Fetch + POST to OLDP (idempotent: 409 → already_exists)
 oldp-ingestor lookup ingest --provider ris --doc-id KORE615402026
+
+# Work through a list of missing decisions (JSON Lines: court, file_number, date)
+oldp-ingestor --state-dir state lookup batch --input missing.jsonl
 ```
 
+`lookup batch` picks the provider from the court, skips decisions OLDP or
+the delivered state already has, and records every outcome in
+`<state-dir>/lookup_batch.jsonl`, so it can be stopped and rerun.
+
 See [docs/lookup.md](docs/lookup.md) for the full agent loop, JSON
-schema, and per-provider capability matrix.
+schema, the batch worklist format and the per-provider capability matrix.
 
 ### Coverage: source totals vs. OLDP
 

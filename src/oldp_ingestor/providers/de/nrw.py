@@ -12,7 +12,11 @@ import requests
 from lxml.cssselect import CSSSelector
 
 from oldp_ingestor.providers.base import CaseProvider
-from oldp_ingestor.providers.lookup import LookupCapability, LookupMixin
+from oldp_ingestor.providers.lookup import (
+    LookupCapability,
+    LookupMixin,
+    file_number_matches,
+)
 from oldp_ingestor.providers.scraper_common import ScraperBaseClient
 
 logger = logging.getLogger(__name__)
@@ -399,6 +403,9 @@ class NrwCaseProvider(LookupMixin, ScraperBaseClient, CaseProvider):
             court = ""
             if " - " in label:
                 az, court = label.split(" - ", 1)
+            # The form matches loosely ("1 A 1/25" also lists "11 A 1/25").
+            if not file_number_matches(file_number, az):
+                continue
             candidates.append(
                 {
                     "doc_id": href,
@@ -413,6 +420,9 @@ class NrwCaseProvider(LookupMixin, ScraperBaseClient, CaseProvider):
             if len(candidates) >= limit:
                 break
         return candidates
+
+    def lookup_source_url(self, doc_id: str) -> str | None:
+        return doc_id
 
     def lookup_fetch(self, doc_id: str) -> dict | None:
         """Fetch a full NRW decision by its source URL.

@@ -12,7 +12,11 @@ import lxml.html
 import requests
 
 from oldp_ingestor.providers.base import CaseProvider
-from oldp_ingestor.providers.lookup import LookupCapability, LookupMixin
+from oldp_ingestor.providers.lookup import (
+    LookupCapability,
+    LookupMixin,
+    normalise_file_number,
+)
 from oldp_ingestor.providers.scraper_common import ScraperBaseClient
 
 logger = logging.getLogger(__name__)
@@ -390,7 +394,7 @@ class NsCaseProvider(LookupMixin, ScraperBaseClient, CaseProvider):
 
     @staticmethod
     def _normalise_az(az: str) -> str:
-        return " ".join(az.split()).lower()
+        return normalise_file_number(az)
 
     def lookup_search(
         self,
@@ -443,6 +447,9 @@ class NsCaseProvider(LookupMixin, ScraperBaseClient, CaseProvider):
             if len(candidates) >= limit:
                 break
         return candidates
+
+    def lookup_source_url(self, doc_id: str) -> str | None:
+        return f"{NS_BASE_URL}{doc_id}"
 
     def lookup_fetch(self, doc_id: str) -> dict | None:
         """Fetch the full voris case dict for ``doc_id``.
