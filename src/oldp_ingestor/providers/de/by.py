@@ -7,10 +7,16 @@ Data format: ZIP files containing XML documents (ISO-8859-1 encoding).
 import logging
 import re
 
+import lxml.html
 import requests
 from lxml import etree
 
 from oldp_ingestor.providers.base import CaseProvider
+from oldp_ingestor.providers.lookup import (
+    LookupCapability,
+    LookupMixin,
+    file_number_matches,
+)
 from oldp_ingestor.providers.scraper_common import ScraperBaseClient
 
 logger = logging.getLogger(__name__)
@@ -36,6 +42,15 @@ _TYPE_MAP = {
 _HIT_COUNT_RE = re.compile(r"([\d.]+)\s+Treffer\s+in\s+([\d.]+)\s+Gerichtsentscheidung")
 _ZERO_HITS_MARKER = "keine Übereinstimmungen gefunden"
 
+# Second line of a hit: "Beschluss vom 15.12.2026 – 102 Sch 126/26 e".
+_HIT_SUBTITLE_RE = re.compile(
+    r"^(?P<type>.+?) vom (?P<date>\d{1,2})\.(?P<month>\d{1,2})\.(?P<year>\d{4})"
+    r"\s*[–-]\s*(?P<file_number>.+)$"
+)
+# Bavarian courts mark electronic files with a trailing "e"
+# ("102 Sch 126/26 e"); citations usually leave it out.
+_E_FILE_SUFFIX_RE = re.compile(r"\s+e$")
+
 CONTENT_TAGS = [
     ("tenor", "Tenor"),
     ("tatbestand", "Tatbestand"),
@@ -54,7 +69,7 @@ def _expand_case_type(type_str: str) -> str:
     return result
 
 
-class ByCaseProvider(ScraperBaseClient, CaseProvider):
+class ByCaseProvider(LookupMixin, ScraperBaseClient, CaseProvider):
     """Fetches case law from gesetze-bayern.de.
 
     Uses session-based navigation with cookie state. Pages through
@@ -80,6 +95,12 @@ class ByCaseProvider(ScraperBaseClient, CaseProvider):
     COVERAGE_COURT_FILTER = {"state_ids": [4]}
     COVERAGE_NOTE = "gesetze-bayern.de hit counter (document type Rechtsprechung)"
 
+    LOOKUP_CAPABILITY = LookupCapability(
+        keys=("file_number",),
+        court_filter={"state_ids": [4]},
+        cost="medium",
+    )
+
     def __init__(
         self,
         date_from: str | None = None,
@@ -92,6 +113,7 @@ class ByCaseProvider(ScraperBaseClient, CaseProvider):
         self.date_from = date_from or ""
         self.date_to = date_to or ""
         self.limit = limit
+        self._search_token: str | None = None
 
     @staticmethod
     def _to_german_date(iso_date: str) -> str:
@@ -116,13 +138,7 @@ class ByCaseProvider(ScraperBaseClient, CaseProvider):
         if not self.date_from and not self.date_to:
             return resp
 
-        # Fetch search form to get CSRF token
-        import lxml.html
-
-        resp = self._get("/Search/Hitlist")
-        tree = lxml.html.fromstring(resp.text)
-        tokens = tree.xpath('//input[@name="__RequestVerificationToken"]/@value')
-        token = tokens[0] if tokens else ""
+        token = self._fetch_search_token()
 
         # Submit search with date fields
         logger.info(
@@ -130,17 +146,34 @@ class ByCaseProvider(ScraperBaseClient, CaseProvider):
             self.date_from,
             self.date_to,
         )
+        return self._post_search(token, date_from=self.date_from, date_to=self.date_to)
+
+    def _fetch_search_token(self) -> str:
+        """Fetch the search form and return its ASP.NET CSRF token."""
+        resp = self._get("/Search/Hitlist")
+        tree = lxml.html.fromstring(resp.text)
+        tokens = tree.xpath('//input[@name="__RequestVerificationToken"]/@value')
+        return tokens[0] if tokens else ""
+
+    def _post_search(
+        self,
+        token: str,
+        date_from: str = "",
+        date_to: str = "",
+        file_number: str = "",
+    ) -> requests.Response:
+        """POST the search form; the response is the first hit list page."""
         return self._post(
             "/Search",
             data={
                 "SearchFields.Content": "",
                 "SearchFields.DatumVon": (
-                    self._to_german_date(self.date_from) if self.date_from else ""
+                    self._to_german_date(date_from) if date_from else ""
                 ),
                 "SearchFields.DatumBis": (
-                    self._to_german_date(self.date_to) if self.date_to else ""
+                    self._to_german_date(date_to) if date_to else ""
                 ),
-                "SearchFields.Aktenzeichen": "",
+                "SearchFields.Aktenzeichen": file_number,
                 "SearchFields.Norm": "",
                 "__RequestVerificationToken": token,
             },
@@ -191,6 +224,22 @@ class ByCaseProvider(ScraperBaseClient, CaseProvider):
     def _get_zip_url(self, doc_id: str) -> str:
         """ZIP download URL for a document."""
         return f"{self.base_url}/Content/Zip/{doc_id}"
+
+    def _document_url(self, doc_id: str) -> str:
+        """Public URL of a document; the ``source_url`` of its case."""
+        return f"{self.base_url}/Content/Document/{doc_id}"
+
+    def _download_xml(self, doc_id: str) -> str | None:
+        """Download the ZIP of a document and return its XML.
+
+        Request errors propagate. ``None`` means the ZIP holds no XML.
+        """
+        zip_url = self._get_zip_url(doc_id)
+        try:
+            return self._get_xml_from_zip(zip_url, encoding="utf-8-sig")
+        except UnicodeDecodeError:
+            # Older docs are iso-8859-1 encoded (no BOM)
+            return self._get_xml_from_zip(zip_url, encoding="iso-8859-1")
 
     def _parse_case_from_xml(self, xml_str: str, source_url: str) -> dict | None:
         """Parse Bavaria XML and return OLDP case dict."""
@@ -287,26 +336,18 @@ class ByCaseProvider(ScraperBaseClient, CaseProvider):
                 if self.failure_tracker.should_skip(doc_id):
                     continue
 
-                zip_url = self._get_zip_url(doc_id)
                 try:
-                    xml_str = self._get_xml_from_zip(zip_url, encoding="utf-8-sig")
-                except UnicodeDecodeError:
-                    # Older docs are iso-8859-1 encoded (no BOM)
-                    try:
-                        xml_str = self._get_xml_from_zip(zip_url, encoding="iso-8859-1")
-                    except requests.RequestException as exc:
-                        # Network failures are not counted toward retry limit:
-                        # they're host-level and likely transient.
-                        logger.warning("Failed to download ZIP for %s: %s", doc_id, exc)
-                        continue
+                    xml_str = self._download_xml(doc_id)
                 except requests.RequestException as exc:
+                    # Network failures are not counted toward retry limit:
+                    # they're host-level and likely transient.
                     logger.warning("Failed to download ZIP for %s: %s", doc_id, exc)
                     continue
 
                 if xml_str is None:
                     continue
 
-                source_url = f"{self.base_url}/Content/Document/{doc_id}"
+                source_url = self._document_url(doc_id)
                 try:
                     case = self._parse_case_from_xml(xml_str, source_url)
                 except Exception as exc:
@@ -324,3 +365,102 @@ class ByCaseProvider(ScraperBaseClient, CaseProvider):
             page += 1
 
         return cases
+
+    # ------------------------------------------------------------------
+    # Targeted citation-based lookup (LookupMixin)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _parse_hits(html: str) -> list[dict]:
+        """Parse the decisions of one hit list page.
+
+        A hit is two lines: ``<court>: <headline>`` (the link to the
+        document) and ``<type> vom <date> – <file number>``.
+        """
+        tree = lxml.html.fromstring(html)
+        hits: list[dict] = []
+        for item in tree.xpath('//li[contains(@class, "hitlistItem")]'):
+            hrefs = item.xpath('.//p[contains(@class, "hltitel")]//a/@href')
+            doc_id = ""
+            if hrefs:
+                m = re.search(r"/Content/Document/([^?#]+)", hrefs[0])
+                doc_id = m.group(1) if m else ""
+            if not doc_id:
+                continue
+            title = " ".join(
+                item.xpath('string(.//p[contains(@class, "hltitel")])').split()
+            )
+            court, sep, headline = title.partition(": ")
+            if not sep:
+                court, headline = "", title
+            subtitle = " ".join(
+                item.xpath('string(.//p[contains(@class, "hlSubTitel")])').split()
+            )
+            m = _HIT_SUBTITLE_RE.match(subtitle)
+            hits.append(
+                {
+                    "doc_id": doc_id,
+                    # The hit list drops the seat of the three Munich courts
+                    # ("BayObLG" for the XML's "BayObLG München").
+                    "court_name": _COURT_NAME_MAP.get(
+                        court, _COURT_NAME_MAP.get(f"{court} München", court)
+                    ),
+                    "file_number": m.group("file_number").strip() if m else "",
+                    "date": (
+                        f"{m.group('year')}-{int(m.group('month')):02d}"
+                        f"-{int(m.group('date')):02d}"
+                        if m
+                        else ""
+                    ),
+                    "ecli": "",
+                    "type": m.group("type") if m else "",
+                    "snippet": headline[:200],
+                }
+            )
+        return hits
+
+    def lookup_search(
+        self,
+        file_number: str | None = None,
+        ecli: str | None = None,
+        court_hint: str | None = None,
+        date: str | None = None,
+        limit: int = 10,
+    ) -> list[dict]:
+        """Look up a Bavarian decision by Aktenzeichen.
+
+        The search form has an Aktenzeichen field that matches by prefix
+        (``102 Sch 126`` finds ``102 Sch 126/26 e``), so the first hit list
+        page is filtered to the exact file number. The first call sets up
+        the server-side session (document type filter and CSRF token, two
+        requests); every further call on the same instance is one POST.
+        """
+        if not file_number:
+            raise ValueError(
+                "gesetze-bayern.de lookup requires file_number (ecli not supported)"
+            )
+
+        if self._search_token is None:
+            self._get("/Search/Filter/DOKTYP/rspr")
+            self._search_token = self._fetch_search_token()
+        html = self._post_search(self._search_token, file_number=file_number).text
+
+        candidates = [
+            hit
+            for hit in self._parse_hits(html)
+            if file_number_matches(file_number, hit["file_number"])
+            or file_number_matches(
+                file_number, _E_FILE_SUFFIX_RE.sub("", hit["file_number"])
+            )
+        ]
+        return candidates[:limit]
+
+    def lookup_source_url(self, doc_id: str) -> str | None:
+        return self._document_url(doc_id)
+
+    def lookup_fetch(self, doc_id: str) -> dict | None:
+        """Fetch a decision by its gesetze-bayern.de document id (one ZIP)."""
+        xml_str = self._download_xml(doc_id)
+        if xml_str is None:
+            return None
+        return self._parse_case_from_xml(xml_str, self._document_url(doc_id))

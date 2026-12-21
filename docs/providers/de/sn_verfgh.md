@@ -105,3 +105,23 @@ that period were online.
 - **Content threshold**: Cases with content shorter than 10 characters are skipped.
 - **Limit applied early**: The `--limit` flag is applied to the entry list
   before fetching detail/PDF content, saving unnecessary HTTP requests.
+
+## Lookup by file number
+
+`lookup search --provider sn-verfgh --file-number "Vf. 18-IV-25"` posts the
+search form with `akz` and open dates. Things to know:
+
+- Only the first file number of a decision is searched by the portal. A
+  decision listed as `Vf. 1-IV-26/(HS)/Vf. 40-IV-26 (e.A.)` is found under
+  `Vf. 1-IV-26`, not under `Vf. 40-IV-26`.
+- Brackets and slashes in `akz` are answered with 403. The lookup therefore
+  reduces the input to its first `Vf. <n>-<roman>-<yy>` number (spelling
+  variants such as `Vf.18-IV-25` are accepted) and refuses anything else as
+  not a file number of this court.
+- `akz` matches as a substring (`Vf. 1-IV-2` lists many); the result list is
+  filtered to the exact number.
+
+The document id is `<first file number>::<decision date>`
+(`Vf. 1-IV-26::2026-08-27`). The PDF path is only known from the result
+list, so `lookup fetch` in a new process repeats the search, and the
+`source_url` is not known before that.

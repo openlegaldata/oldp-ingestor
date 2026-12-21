@@ -80,3 +80,16 @@ oldp-ingestor -v cases --provider sn-ovg --date-from 2026-09-01 --date-to 2026-1
 # Local check without writing to OLDP
 oldp-ingestor --sink json-file --output-dir /tmp/sn-ovg cases --provider sn-ovg --date-from 2026-09-15 --limit 3
 ```
+
+## Lookup by file number
+
+`lookup search --provider sn-ovg --file-number "6 D 4/26"` posts the search
+form with `akz` and open dates. `akz` matches as a substring and needs the
+usual spacing (`6D4/26` finds nothing); the result list is filtered to the
+exact number. A decision joining several files (`4 A 1/25, 4 A 2/25`) is
+found under each of them.
+
+The PDFs carry no metadata, so the document id is
+`<file number as listed>::<PDF name>` (`6 D 4/26::26D4.B01`). `lookup fetch`
+in a new process repeats the search with the first file number and takes the
+row with that PDF. The `source_url` is the PDF URL and follows from the id.

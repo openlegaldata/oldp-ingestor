@@ -15,6 +15,11 @@ from collections.abc import Iterator
 import lxml.html
 
 from oldp_ingestor.providers.base import CaseProvider
+from oldp_ingestor.providers.lookup import (
+    LookupCapability,
+    LookupMixin,
+    file_number_matches,
+)
 from oldp_ingestor.providers.playwright_client import PlaywrightBaseClient
 
 logger = logging.getLogger(__name__)
@@ -61,6 +66,13 @@ SN_OLDP_SLUGS = {
 
 # Reverse map: value -> court name
 _COURT_BY_VALUE = {v: k for k, v in COURTS.items()}
+
+# Lookup document id: "<court>::<file number>::<date>". A PDF only comes
+# from clicking its row in a result list, so the id names the row.
+_DOC_ID_SEP = "::"
+# A file-number search matches by prefix ("1 T 4" lists "1 T 483/06"), so
+# the exact row can sit on a later result page (about six rows each).
+_LOOKUP_MAX_PAGES = 5
 
 # A decision type as a single word: "Urteil", "Beschluss", "Endurteil",
 # "Hinweisbeschluss", "Versäumnisurteil", ... ("Beschluß" before 2006).
@@ -113,7 +125,7 @@ def extract_case_type(text: str, file_number: str = "") -> str | None:
     return None
 
 
-class SnCaseProvider(PlaywrightBaseClient, CaseProvider):
+class SnCaseProvider(LookupMixin, PlaywrightBaseClient, CaseProvider):
     """Fetches case law from ESAMOSplus (Saxon ordinary courts).
 
     Uses Playwright to handle ASP.NET WebForms ViewState/PostBack.
@@ -145,6 +157,12 @@ class SnCaseProvider(PlaywrightBaseClient, CaseProvider):
     # specialised courts.
     COVERAGE_COURT_FILTER = {"slugs": sorted(set(SN_OLDP_SLUGS.values()))}
     COVERAGE_NOTE = "search result rows, paged through (~6 per page)"
+
+    LOOKUP_CAPABILITY = LookupCapability(
+        keys=("file_number", "court"),
+        court_filter={"slugs": sorted(set(SN_OLDP_SLUGS.values()))},
+        cost="high",
+    )
 
     SOURCE = {
         "name": "ESAMOSplus Sachsen",
@@ -281,7 +299,13 @@ class SnCaseProvider(PlaywrightBaseClient, CaseProvider):
         return {"slugs": [slug]} if slug else None
 
     def _iter_result_pages(
-        self, page, date_from: str | None, date_to: str | None
+        self,
+        page,
+        date_from: str | None,
+        date_to: str | None,
+        file_number: str | None = None,
+        all_courts: bool = False,
+        court: str | None = None,
     ) -> Iterator[list[dict]]:
         """Submit the search on *page* and yield the parsed rows page by page.
 
@@ -289,17 +313,34 @@ class SnCaseProvider(PlaywrightBaseClient, CaseProvider):
         (YYYY-MM-DD, either may be ``None``). The next result page is only
         requested once the consumer asks for it, so callers can click the
         document buttons of the current page in between.
+
+        Args:
+            page: Playwright page to drive.
+            date_from: Range start (YYYY-MM-DD) or ``None``.
+            date_to: Range end (YYYY-MM-DD) or ``None``.
+            file_number: Filled into the Aktenzeichen field (``#DV1_C36``),
+                which matches by prefix.
+            court: Court name to select instead of the provider's ``court``.
+            all_courts: Without a court, clear the free-text court
+                field (``#DV1_C33``). The form prefills it with
+                "Oberlandesgericht Dresden", which limits a search to that
+                court (2026-12-21: an LG Leipzig file number is only found
+                with the field cleared or the court selected).
         """
         logger.info("Loading ESAMOSplus search page...")
         page.goto(SEARCH_URL, timeout=60000)
         page.wait_for_selector("#DV1_C24", timeout=30000)
 
         # Set court filter if specified
-        if self.court:
-            court_value = COURTS.get(self.court)
-            if court_value:
-                page.select_option("#DV1_C39", court_value)
-                time.sleep(1)  # Wait for auto-postback
+        court_value = COURTS.get(court or self.court or "")
+        if court_value:
+            page.select_option("#DV1_C39", court_value)
+            time.sleep(1)  # Wait for auto-postback
+        elif all_courts:
+            page.fill("#DV1_C33", "")
+
+        if file_number:
+            page.fill("#DV1_C36", file_number)
 
         # Set date range
         if date_from:
@@ -361,10 +402,44 @@ class SnCaseProvider(PlaywrightBaseClient, CaseProvider):
             page.close()
             self.close()
 
-    def get_cases(self) -> list[dict]:
-        """Navigate ESAMOSplus, search, and extract cases."""
+    def _download_into(self, page, doc_btn_name: str, entry: dict) -> None:
+        """Click a row's document button and add the PDF text to *entry*.
+
+        Sets ``content``, ``source_url`` and (if found) ``type``. *entry*
+        is left without ``content`` when the PDF has no usable text. The
+        server responds with Content-Disposition: attachment, so the page
+        stays on the results table (no navigation).
+        """
         import pymupdf
 
+        with page.expect_download(timeout=30000) as download_info:
+            page.click(f'input[name="{doc_btn_name}"]')
+
+        download = download_info.value
+        pdf_path = download.path()
+        if not pdf_path:
+            return
+        doc = pymupdf.open(str(pdf_path))
+        paragraphs = []
+        for pg in doc:
+            text = pg.get_text()
+            if text.strip():
+                paragraphs.append(text)
+        doc.close()
+        if not paragraphs:
+            return
+        content = "\n".join(f"<p>{t}</p>" for t in paragraphs)
+        if len(content) < 10:
+            return
+        entry["content"] = content
+        case_type = extract_case_type("\n".join(paragraphs), entry["file_number"])
+        if case_type:
+            entry["type"] = case_type
+        # download.url is the PDF request URL
+        entry["source_url"] = download.url or SEARCH_URL
+
+    def get_cases(self) -> list[dict]:
+        """Navigate ESAMOSplus, search, and extract cases."""
         cases: list[dict] = []
         self._ensure_browser()
         page = self._context.new_page()
@@ -376,34 +451,8 @@ class SnCaseProvider(PlaywrightBaseClient, CaseProvider):
                     if not doc_btn_name:
                         continue
 
-                    # Download PDF by clicking document button.
-                    # The server responds with Content-Disposition: attachment,
-                    # so the page stays on the results table (no navigation).
                     try:
-                        with page.expect_download(timeout=30000) as download_info:
-                            page.click(f'input[name="{doc_btn_name}"]')
-
-                        download = download_info.value
-                        pdf_path = download.path()
-                        if pdf_path:
-                            doc = pymupdf.open(str(pdf_path))
-                            paragraphs = []
-                            for pg in doc:
-                                text = pg.get_text()
-                                if text.strip():
-                                    paragraphs.append(text)
-                            doc.close()
-                            if paragraphs:
-                                content = "\n".join(f"<p>{t}</p>" for t in paragraphs)
-                                if len(content) >= 10:
-                                    entry["content"] = content
-                                    case_type = extract_case_type(
-                                        "\n".join(paragraphs), entry["file_number"]
-                                    )
-                                    if case_type:
-                                        entry["type"] = case_type
-                                    # download.url is the PDF request URL
-                                    entry["source_url"] = download.url or SEARCH_URL
+                        self._download_into(page, doc_btn_name, entry)
                     except Exception as exc:
                         logger.warning(
                             "Failed to download PDF for %s: %s",
@@ -426,3 +475,102 @@ class SnCaseProvider(PlaywrightBaseClient, CaseProvider):
             self.close()
 
         return cases
+
+    # ------------------------------------------------------------------
+    # Targeted citation-based lookup (LookupMixin)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _court_name(court_hint: str | None) -> str | None:
+        """Map a court hint (ESAMOSplus name or OLDP slug) to a key of COURTS."""
+        hint = (court_hint or "").strip()
+        if hint in COURTS:
+            return hint
+        for name, slug in SN_OLDP_SLUGS.items():
+            if hint.lower() == slug:
+                return name
+        return None
+
+    def _matching_rows(self, page, file_number: str, court: str | None):
+        """Search by file number; yield the exact rows of the first pages.
+
+        Rows are yielded while their result page is open, so the caller
+        can click a row's document button.
+        """
+        pages = self._iter_result_pages(
+            page, None, None, file_number=file_number, all_courts=True, court=court
+        )
+        for page_no, entries in enumerate(pages):
+            for entry in entries:
+                if file_number_matches(file_number, entry["file_number"]):
+                    yield entry
+            if page_no + 1 >= _LOOKUP_MAX_PAGES:
+                return
+
+    def lookup_search(
+        self,
+        file_number: str | None = None,
+        ecli: str | None = None,
+        court_hint: str | None = None,
+        date: str | None = None,
+        limit: int = 10,
+    ) -> list[dict]:
+        """Look up an ESAMOSplus decision by Aktenzeichen (one search).
+
+        ``court_hint`` (an ESAMOSplus court name such as "Landgericht
+        Leipzig", or the OLDP slug) limits the search to that court;
+        without it all courts of the portal are searched.
+        """
+        if not file_number:
+            raise ValueError("ESAMOSplus lookup requires file_number")
+
+        self._ensure_browser()
+        page = self._context.new_page()
+        try:
+            candidates = [
+                {
+                    "doc_id": _DOC_ID_SEP.join(
+                        (entry["court_name"], entry["file_number"], entry["date"])
+                    ),
+                    "court_name": entry["court_name"],
+                    "file_number": entry["file_number"],
+                    "date": entry["date"],
+                    "ecli": "",
+                    "type": "",
+                    "snippet": entry.get("abstract", "")[:200],
+                }
+                for entry in self._matching_rows(
+                    page, file_number, self._court_name(court_hint)
+                )
+            ]
+        finally:
+            page.close()
+        return candidates[:limit]
+
+    def lookup_fetch(self, doc_id: str) -> dict | None:
+        """Fetch a decision by the document id of a search candidate.
+
+        Repeats the file-number search (the PDF only comes from clicking
+        its result row), then downloads the PDF.
+        """
+        parts = doc_id.split(_DOC_ID_SEP)
+        if len(parts) != 3:
+            raise ValueError(f"Not an ESAMOSplus document id: {doc_id!r}")
+        court_name, file_number, date = parts
+
+        self._ensure_browser()
+        page = self._context.new_page()
+        try:
+            for entry in self._matching_rows(
+                page, file_number, self._court_name(court_name)
+            ):
+                if entry["court_name"] != court_name or entry["date"] != date:
+                    continue
+                doc_btn_name = entry.pop("doc_btn_name", "")
+                if not doc_btn_name:
+                    return None
+                self._download_into(page, doc_btn_name, entry)
+                return entry if "content" in entry else None
+            return None
+        finally:
+            page.close()

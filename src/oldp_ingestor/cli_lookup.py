@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import sys
 from typing import Any
 
@@ -50,6 +51,12 @@ _LOOKUP_PROVIDERS: dict[str, tuple[str, str]] = {
     "juris-sl": ("oldp_ingestor.providers.de.juris", "SlCaseProvider"),
     "juris-he": ("oldp_ingestor.providers.de.juris", "HeCaseProvider"),
     "juris-th": ("oldp_ingestor.providers.de.juris", "ThCaseProvider"),
+    "by": ("oldp_ingestor.providers.de.by", "ByCaseProvider"),
+    "hb": ("oldp_ingestor.providers.de.hb", "BremenCaseProvider"),
+    "sn-ovg": ("oldp_ingestor.providers.de.sn_ovg", "SnOvgCaseProvider"),
+    "sn-verfgh": ("oldp_ingestor.providers.de.sn_verfgh", "SnVerfghCaseProvider"),
+    "sn": ("oldp_ingestor.providers.de.sn", "SnCaseProvider"),
+    "eu": ("oldp_ingestor.providers.de.eu", "EuCaseProvider"),
 }
 
 
@@ -330,6 +337,94 @@ def cmd_lookup_ingest(args) -> int:
             "case": _slim_case_for_response(case),
         }
     )
+
+
+def _oldp_case_check(client):
+    """Build the ``oldp_has_case`` callback of a batch for an OLDP client.
+
+    One list request per item (``court`` + exact ``file_number``, and the
+    ``date`` if the item has one); all three columns are indexed.
+    """
+
+    def has_case(court: dict, item) -> bool:
+        params = {"court": court["id"], "file_number": item.file_number, "limit": 1}
+        if item.date:
+            params["date"] = item.date
+        return bool(client.get("/api/cases/", params=params).get("count"))
+
+    return has_case
+
+
+def cmd_lookup_batch(args) -> int:
+    """Look up and ingest a worklist of decisions.
+
+    Prints the run summary as one JSON object. Exit code 0 when every
+    processed item got an answer, 1 when items errored or a provider was
+    stopped (they are retried by the next run), 2 for unusable input.
+    """
+    from oldp_ingestor.cli import _make_sink
+    from oldp_ingestor.lookup_batch import (
+        STATE_FILE,
+        BatchOptions,
+        BatchState,
+        LookupBatch,
+        read_worklist,
+    )
+    from oldp_ingestor.providers.delivered import DeliveredSet, NullDeliveredSet
+
+    try:
+        if args.input == "-":
+            items = list(read_worklist(sys.stdin))
+        else:
+            with open(args.input, encoding="utf-8") as f:
+                items = list(read_worklist(f))
+    except (OSError, ValueError) as exc:
+        return _emit({"status": "error", "reason": str(exc)})
+
+    state_dir = getattr(args, "state_dir", "") or ""
+    if not state_dir:
+        logger.warning(
+            "No --state-dir: outcomes are not remembered, a rerun asks the "
+            "sources for every item again"
+        )
+    state = BatchState(os.path.join(state_dir, STATE_FILE) if state_dir else None)
+
+    def make_delivered(name: str):
+        if not state_dir:
+            return NullDeliveredSet()
+        return DeliveredSet(state_dir=state_dir, provider=name)
+
+    oldp_has_case = None
+    if args.check_oldp and getattr(args, "sink", "api") == "api":
+        from oldp_ingestor.client import OLDPClient
+
+        oldp_has_case = _oldp_case_check(OLDPClient.from_settings())
+
+    batch = LookupBatch(
+        provider_caps={
+            name: _load_provider_cls(name).LOOKUP_CAPABILITY
+            for name in _LOOKUP_PROVIDERS
+        },
+        make_provider=lambda name: _instantiate(name, args),
+        sink=_make_sink(args),
+        state=state,
+        load_courts=_fetch_all_courts,
+        make_delivered=make_delivered,
+        oldp_has_case=oldp_has_case,
+        options=BatchOptions(
+            providers=frozenset(args.provider or ()),
+            limit=args.limit,
+            max_per_item=args.max_per_item,
+            retry_after_days=args.retry_after_days,
+            max_provider_errors=args.max_provider_errors,
+        ),
+    )
+    try:
+        summary = batch.run(items)
+    except Exception as exc:  # noqa: BLE001 — e.g. the courts API is down
+        return _emit({"status": "error", "reason": f"{type(exc).__name__}: {exc}"})
+    _emit(summary)
+    return 1 if summary["status"] == "partial" else 0
 
 
 def _slim_case_for_response(case: dict) -> dict:

@@ -118,3 +118,17 @@ bash dev-deployment/ingest.sh cases hb
   fields (using `text_content()` alone would lose the separators).
 - **Detail page for abstract**: The Leitsatz (abstract) is only available on the
   detail page, which requires a separate HTTP request per case.
+
+## Lookup by file number
+
+The Bremen portals have no search, only the listings. `lookup search
+--provider hb --file-number "2 U 106/22" --court-hint olg` reads the listing
+of that court (`olg`, `ovg`, `vg`, `lag`, `stgh`, the OLDP slug or the court
+name; without a usable hint all five) and matches the file number locally.
+No PDF or detail page is fetched for the search, and the listings are read
+once per process, so further lookups cost no request.
+
+Only decisions still in the listings can be found. The document id is the
+PDF URL, which is also the `source_url`. `lookup fetch` reads the listing of
+the court the URL belongs to, then the PDF and, if the row links one, the
+detail page for the Leitsatz.

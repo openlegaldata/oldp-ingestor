@@ -99,7 +99,9 @@ Returns a `hydra:Collection` with paginated `member[]` items, newest first.
 | `pageIndex` | 0-indexed page number |
 | `court` | Filter by court code (e.g. `BGH`, `BVerfG`); was `courtType` |
 | `dateFrom` / `dateTo` | Decision date range (ISO 8601), honoured server-side; was `decisionDateFrom` / `decisionDateTo` (which the old endpoint ignored) |
-| `searchTerm` | Full-text search (used by citation lookup) |
+| `fileNumber` | File number, prefix match (`VI ZR 127` also lists `VI ZR 127/14`); used by citation lookup |
+| `ecli` | Exact ECLI; used by citation lookup |
+| `searchTerm` | Fuzzy full-text search. Not used: a file number returns hundreds of hits and the decision itself is not on the first page |
 
 **Response item fields:**
 

@@ -127,3 +127,9 @@ Live check (2026-12-03): 2024 → RII 5,742 vs. OLDP 5,314; March 2024 → 490 v
 - **Empty content**: Cases with no content sections are skipped.
 - **ZIP format**: Each ZIP contains exactly one XML file; the provider extracts
   the first entry.
+
+## Lookup
+
+RII has no `lookup` support. The same federal decisions are in the RIS API
+(`--provider ris`), which answers a file-number or ECLI query in one request;
+the RII search would need a browser session for the same result.

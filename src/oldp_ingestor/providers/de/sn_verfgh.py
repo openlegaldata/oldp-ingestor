@@ -12,6 +12,7 @@ import lxml.html
 import requests
 
 from oldp_ingestor.providers.base import CaseProvider
+from oldp_ingestor.providers.lookup import LookupCapability, LookupMixin
 from oldp_ingestor.providers.scraper_common import ScraperBaseClient
 
 logger = logging.getLogger(__name__)
@@ -19,6 +20,16 @@ logger = logging.getLogger(__name__)
 SN_VERFGH_BASE_URL = "https://www.justiz.sachsen.de/esaver"
 SEARCH_ENDPOINT = f"{SN_VERFGH_BASE_URL}/answers.php"
 _NO_RESULTS = "keine Eintr"  # "Es wurden keine Einträge gefunden!"
+
+# One file number: "Vf. 18-IV-25". A listed decision can name several,
+# "Vf. 1-IV-26/(HS)/Vf. 40-IV-26 (e.A.)" (main and interim proceedings).
+_FILE_NUMBER_RE = re.compile(r"Vf\.?\s*(\d+)\s*-\s*([IVX]+)\s*-\s*(\d+)", re.IGNORECASE)
+
+# Lookup document id: "<first file number>::<decision date>". The PDF path
+# is not stable (the portal renumbers attachments), the result list is the
+# only place with the metadata, and it can only be searched by file number.
+_DOC_ID_SEP = "::"
+
 
 GERMAN_MONTHS = {
     "Januar": "01",
@@ -60,13 +71,21 @@ _H4_PATTERNS = [
 ]
 
 
+def _file_numbers(text: str) -> list[str]:
+    """The single file numbers named in *text*, as ``Vf. 18-IV-25``, in order."""
+    return [
+        f"Vf. {int(number)}-{chamber.upper()}-{year}"
+        for number, chamber, year in _FILE_NUMBER_RE.findall(text or "")
+    ]
+
+
 def _parse_verfgh_date(day: str, month_name: str, year: str) -> str:
     """Convert German date parts to YYYY-MM-DD."""
     month = GERMAN_MONTHS.get(month_name, "01")
     return f"{year}-{month}-{int(day):02d}"
 
 
-class SnVerfghCaseProvider(ScraperBaseClient, CaseProvider):
+class SnVerfghCaseProvider(LookupMixin, ScraperBaseClient, CaseProvider):
     """Fetches case law from the Sachsen VerfGH decision database.
 
     Uses AJAX POST to /esaver/answers.php. All results are returned
@@ -95,6 +114,12 @@ class SnVerfghCaseProvider(ScraperBaseClient, CaseProvider):
     COVERAGE_COURT_FILTER = {"slugs": ["verfgsn"]}
     COVERAGE_NOTE = "answers.php result rows (one search per range)"
 
+    LOOKUP_CAPABILITY = LookupCapability(
+        keys=("file_number",),
+        court_filter={"slugs": ["verfgsn"]},
+        cost="medium",
+    )
+
     SOURCE = {
         "name": "Verfassungsgerichtshof Sachsen",
         "homepage": "https://www.justiz.sachsen.de/esaver/",
@@ -115,19 +140,27 @@ class SnVerfghCaseProvider(ScraperBaseClient, CaseProvider):
         self.date_to = date_to or ""
         self.limit = limit
 
-    def _search(self, date_from: str | None = None, date_to: str | None = None) -> str:
+    def _search(
+        self,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        file_number: str = "",
+    ) -> str:
         """POST search and return HTML fragment with results.
 
         Args:
             date_from: Range start (YYYY-MM-DD); open-ended when empty.
             date_to: Range end (YYYY-MM-DD); open-ended when empty.
+            file_number: Sent as ``akz``; matches as a substring of the
+                listed file number (``Vf. 18-IV`` finds every year's
+                ``Vf. 18-IV-..``).
         """
         data = {
             "funkt": "search",
             "verfart": "",
             "feldnorm": "",
             "feldgrund": "",
-            "akz": "",
+            "akz": file_number,
             "stichwort": "",
             "entschart": "",
             "ecli": "",
@@ -295,3 +328,90 @@ class SnVerfghCaseProvider(ScraperBaseClient, CaseProvider):
                 break
 
         return cases
+
+    # ------------------------------------------------------------------
+    # Targeted citation-based lookup (LookupMixin)
+    # ------------------------------------------------------------------
+
+    def _lookup_entries(self, file_number: str) -> dict[str, dict]:
+        """Search by file number; return the exact matches by document id.
+
+        Only the first ``Vf. N-X-YY`` number of *file_number* is sent: the
+        portal answers 403 to the brackets and slashes of a combined number
+        such as ``Vf. 1-IV-26/(HS)/Vf. 40-IV-26 (e.A.)`` (2026-12-21). It
+        also finds such a decision only by its first number, so a lookup
+        of ``Vf. 40-IV-26`` comes back empty.
+        """
+        wanted = _file_numbers(file_number)
+        if not wanted:
+            raise ValueError(
+                f"Not a Sachsen VerfGH file number (expected 'Vf. 18-IV-25'): "
+                f"{file_number!r}"
+            )
+        html = self._search(file_number=wanted[0])
+        if _NO_RESULTS in html:
+            return {}
+        entries: dict[str, dict] = {}
+        for entry in self._parse_results(html):
+            listed = _file_numbers(entry["file_number"])
+            if not entry.get("pdf_link") or wanted[0] not in listed:
+                continue
+            doc_id = f"{listed[0]}{_DOC_ID_SEP}{entry['date']}"
+            self._remember_lookup_entry(doc_id, entry)
+            entries[doc_id] = entry
+        return entries
+
+    def lookup_search(
+        self,
+        file_number: str | None = None,
+        ecli: str | None = None,
+        court_hint: str | None = None,
+        date: str | None = None,
+        limit: int = 10,
+    ) -> list[dict]:
+        """Look up a VerfGH decision by Aktenzeichen (one search)."""
+        if not file_number:
+            raise ValueError(
+                "Sachsen VerfGH lookup requires file_number (ecli not supported)"
+            )
+        candidates = [
+            {
+                "doc_id": doc_id,
+                "court_name": entry["court_name"],
+                "file_number": entry["file_number"],
+                "date": entry["date"],
+                "ecli": "",
+                "type": entry["type"],
+                "snippet": (entry.get("abstract") or "")[:200],
+            }
+            for doc_id, entry in self._lookup_entries(file_number).items()
+        ]
+        return candidates[:limit]
+
+    def lookup_source_url(self, doc_id: str) -> str | None:
+        entry = self._recall_lookup_entry(doc_id)
+        return f"{SN_VERFGH_BASE_URL}/{entry['pdf_link']}" if entry else None
+
+    def lookup_fetch(self, doc_id: str) -> dict | None:
+        """Fetch a decision by the document id of a search candidate.
+
+        Uses the listing entry kept by :meth:`lookup_search`; in a new
+        process the search is repeated with the file number in the id.
+        Then one PDF download.
+        """
+        entry = self._recall_lookup_entry(doc_id)
+        if entry is None:
+            listed, sep, _date = doc_id.rpartition(_DOC_ID_SEP)
+            if not sep:
+                raise ValueError(f"Not a Sachsen VerfGH document id: {doc_id!r}")
+            entry = self._lookup_entries(listed).get(doc_id)
+            if entry is None:
+                return None
+        case = {k: v for k, v in entry.items() if k != "pdf_link"}
+        pdf_url = f"{SN_VERFGH_BASE_URL}/{entry['pdf_link']}"
+        content = self._extract_text_from_pdf(pdf_url)
+        if not content or len(content) < 10:
+            return None
+        case["content"] = content
+        case["source_url"] = pdf_url
+        return case

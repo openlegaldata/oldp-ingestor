@@ -138,3 +138,25 @@ ESAMOSplus publishes with long delays, so the provider sets
 - **Request delay**: Default 0.5s between page interactions (Playwright default).
 - **Court iteration**: The provider iterates all 15 courts sequentially by
   changing the dropdown selection.
+
+## Lookup by file number
+
+`lookup search --provider sn --file-number "1 T 483/06"` fills the
+Aktenzeichen field (`#DV1_C36`, prefix match) with open dates and filters
+the result table to the exact number.
+
+The search form comes with "Oberlandesgericht Dresden" prefilled in the
+free-text court field (`#DV1_C33`), which limits a search to that court.
+The lookup clears it to search all courts, or selects the court in the
+dropdown (`#DV1_C39`) when `--court-hint` names one, by ESAMOSplus name
+(`"Landgericht Leipzig"`) or OLDP slug (`lg-leipzig`). At most five result
+pages are read.
+
+A decision has no address of its own: the PDF is a postback download from
+the result table. The document id is therefore
+`<court>::<file number>::<decision date>`
+(`Landgericht Leipzig::1 T 483/06::2006-06-15`), and `lookup fetch` runs the
+search again and clicks the row that matches all three. For the same reason
+every case has the same `source_url` (`.../pages/treffer.aspx`) and
+`lookup batch` cannot tell from the delivered state whether a decision was
+fetched before; it relies on its own state file and the OLDP check.

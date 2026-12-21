@@ -17,6 +17,22 @@ _INJECTION_PATTERNS = re.compile(
 MIN_CONTENT_LENGTH = 100
 MIN_DATE = "1950-01-01"
 
+#: Maximum lengths of the OLDP cases API.
+_MAX_FIELD_LENGTHS = (("file_number", 100), ("title", 255), ("court_name", 255))
+
+
+def sanitise_case(case: dict) -> dict:
+    """Return *case* fit for the OLDP cases API.
+
+    Truncates the fields the API limits in length and drops ``None``
+    values (the API rejects null for optional fields).
+    """
+    case = dict(case)
+    for name, max_len in _MAX_FIELD_LENGTHS:
+        if isinstance(case.get(name), str) and len(case[name]) > max_len:
+            case[name] = case[name][:max_len]
+    return {k: v for k, v in case.items() if v is not None}
+
 
 def validate_case(case: dict) -> str | None:
     """Validate a case dict before POSTing to the API.

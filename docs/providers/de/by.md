@@ -107,3 +107,20 @@ dates → 27,424 vs. 18,232.
 - **Session cookies**: Search requires an active session. The provider POSTs to
   the filter endpoint first to establish cookies.
 - **Empty content**: Cases with no text content sections are skipped.
+
+## Lookup by file number
+
+`lookup search --provider by --file-number "102 Sch 126/26"` posts the same
+search form with `SearchFields.Aktenzeichen` and no dates. The field matches
+by prefix, so the hit list (`li.hitlistItem`: `p.hltitel` = "<court>:
+<headline>" with the link to `/Content/Document/<id>`, `p.hlSubTitel` =
+"Beschluss vom 15.12.2026 – 102 Sch 126/26 e") is filtered to the exact file
+number. Bavarian courts append ` e` to the numbers of electronic files;
+citations usually leave it out, so both spellings match. Only the first page
+of hits is read.
+
+The document id is the gesetze-bayern.de id (`Y-300-Z-BECKRS-B-2026-N-34143`);
+`lookup fetch` downloads `/Content/Zip/<id>` like the regular run. The first
+search of a process costs three requests (filter, token, search), later ones
+one: a new POST replaces the previous search of the session and the token
+stays valid.

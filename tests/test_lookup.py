@@ -165,13 +165,18 @@ def test_ris_lookup_search_filters_to_exact_file_number():
     assert hits[0]["ecli"] == "ECLI:DE:BGH:3"
 
 
-def test_ris_lookup_search_by_ecli_uses_searchterm():
+def test_ris_lookup_search_uses_the_dedicated_filters():
     members = [_ris_member("X", "ECLI:DE:BGH:99", ["VI ZR 1/00"])]
     provider = _FakeRis({"member": members})
     hits = provider.lookup_search(ecli="ECLI:DE:BGH:99", limit=5)
     assert len(hits) == 1
-    # The query is delivered via searchTerm (the API has no dedicated ecli filter)
-    assert provider.search_calls[0][1]["searchTerm"] == "ECLI:DE:BGH:99"
+    assert provider.search_calls[0][1]["ecli"] == "ECLI:DE:BGH:99"
+
+    provider.lookup_search(file_number="VI ZR 1/00")
+    params = provider.search_calls[1][1]
+    assert params["fileNumber"] == "VI ZR 1/00"
+    # Not the full-text search: it buries the exact hit under hundreds.
+    assert "searchTerm" not in params and "ecli" not in params
 
 
 def test_ris_lookup_search_rejects_empty_args():
@@ -185,6 +190,11 @@ def test_ris_lookup_search_applies_court_hint_only_when_known():
     p1 = _FakeRis({"member": members})
     p1.lookup_search(file_number="VI ZR 1/00", court_hint="BGH")
     assert p1.search_calls[0][1].get("court") == "BGH"
+
+    # The OLDP slug of a federal court is its code in lower case.
+    p3 = _FakeRis({"member": members})
+    p3.lookup_search(file_number="VI ZR 1/00", court_hint="bverwg")
+    assert p3.search_calls[0][1].get("court") == "BVerwG"
 
     p2 = _FakeRis({"member": members})
     # An arbitrary court name (not in the federal court list) is ignored
@@ -228,7 +238,10 @@ def test_nrw_lookup_search_parses_einergebnis(monkeypatch):
 
     monkeypatch.setattr(provider, "_post", fake_post)
     hits = provider.lookup_search(file_number="23 A 416/25.A")
+    # The form matches loosely; only the exact file number is a candidate.
+    assert len(hits) == 1
     assert hits[0]["doc_id"] == "https://nrwe.justiz.nrw.de/x/y.html"
+    assert provider.lookup_source_url(hits[0]["doc_id"]) == hits[0]["doc_id"]
     assert hits[0]["court_name"] == "Oberverwaltungsgericht NRW"
     assert hits[0]["file_number"] == "23 A 416/25.A"
 

@@ -24,6 +24,8 @@ src/oldp_ingestor/
 ├── court_analysis.py         # court gap analysis from logs
 ├── coverage.py               # source vs. OLDP counts (OldpCaseCounter, measure)
 ├── cli_coverage.py           # `coverage` subcommand
+├── cli_lookup.py             # `lookup` subcommands (providers, search, fetch, ingest, batch)
+├── lookup_batch.py           # worklist loop behind `lookup batch` (routing, state, selection)
 ├── providers/
 │   ├── base.py               # Provider → LawProvider, CaseProvider (abstract bases)
 │   ├── http_client.py        # HttpBaseClient — session, retry, pacing
@@ -290,6 +292,26 @@ counter or API total, never document fetches) with the public OLDP cases API
 for the provider's `coverage_court_filter()` (`COVERAGE_COURT_FILTER`, else
 `LOOKUP_CAPABILITY.court_filter`). New providers should implement
 `count_cases` and declare the filter. See `docs/coverage.md`.
+
+## Lookup (targeted fetch by file number)
+
+`oldp-ingestor lookup search|fetch|ingest --provider <name>` fetch one
+decision by file number (ris and eu also by ECLI); `lookup batch --input
+worklist.jsonl` works through a list. Lookup providers inherit `LookupMixin`
+(`providers/lookup.py`), declare `LOOKUP_CAPABILITY` and are registered in
+`_LOOKUP_PROVIDERS` (`cli_lookup.py`; the order is the routing priority of
+the batch). All case providers except rii have it. Rules:
+
+- `lookup_search` returns exact matches only (`file_number_matches()`); the
+  upstream searches match by prefix or substring.
+- `lookup_fetch(doc_id)` must work in a new process from the id alone.
+- `lookup_source_url(doc_id)` must not send a request; return `None` when the
+  URL is only known after the fetch.
+- The batch state is `<state-dir>/lookup_batch.jsonl` (append-only). It also
+  reads and extends `delivered_<provider>.json`, so do not run a batch for a
+  provider while its cron job runs.
+
+See `docs/lookup.md`.
 
 ## Common pitfalls
 

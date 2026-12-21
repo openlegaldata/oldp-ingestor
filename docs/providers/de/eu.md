@@ -153,3 +153,20 @@ orders, AG opinions, ...) by `work_date_document`; the ingest skips documents
 without a German HTML rendition or a parseable CELEX case number, and
 `get_cases` caps a run at 10,000 ECLIs. Verified 2026-12-03: 2024 → 1,687
 ECLIs (OLDP: 103); all dates → 47,048.
+
+## Lookup by case number or ECLI
+
+`lookup search --provider eu --file-number "C-131/12"` turns the case number
+into a CELEX pattern and filters the SPARQL query with it: `C-131/12` →
+`^62012C[A-Z]0131`, `T-123/15` → `^62015T[A-Z]0123`, `F-…` likewise; a number
+without a letter (`309/85`, the form used before 1989) is taken as a Court of
+Justice case. A suffix (`C-660/17 P`) is ignored. `--ecli` filters on the
+exact ECLI instead. Both are checked against a strict pattern before they go
+into the query.
+
+One case number usually yields several documents: the judgment or order and
+the Advocate General's opinion. They are returned oldest first with their
+type; the document id is the CELEX id (`62012CJ0131`). `lookup fetch` asks
+SPARQL for ECLI and date if the search did not run in the same process and
+then fetches the German text like the regular run. The `source_url` is the
+EUR-Lex URL for the CELEX id.

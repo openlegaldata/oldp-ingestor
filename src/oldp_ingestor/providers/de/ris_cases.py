@@ -27,7 +27,11 @@ from oldp_ingestor.providers.de.ris_common import (
     RISBaseClient,
     extract_body,
 )
-from oldp_ingestor.providers.lookup import LookupCapability, LookupMixin
+from oldp_ingestor.providers.lookup import (
+    LookupCapability,
+    LookupMixin,
+    normalise_file_number,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -86,6 +90,8 @@ def _has_text_beyond_title(body: str) -> bool:
 # single list serves the upstream query and the OLDP-side coverage
 # declaration used by the lookup mixin.
 _RIS_COURT_TYPES = ("BGH", "BFH", "BVerwG", "BAG", "BSG", "BPatG", "BVerfG")
+# Lookup court hints come as RIS code or as OLDP slug ("bgh").
+_RIS_COURT_BY_LOWER = {code.lower(): code for code in _RIS_COURT_TYPES}
 
 #: ``totalItems`` on the list endpoint is capped at this value (the search
 #: backend stops counting there). Counts that reach it are split by date.
@@ -518,7 +524,7 @@ class RISCaseProvider(LookupMixin, RISBaseClient, CaseProvider):
         senate letters (lowercase is unusual but documents do appear with
         both forms).
         """
-        return " ".join(fn.split()).lower()
+        return normalise_file_number(fn)
 
     def lookup_search(
         self,
@@ -530,25 +536,30 @@ class RISCaseProvider(LookupMixin, RISBaseClient, CaseProvider):
     ) -> list[dict]:
         """Search RIS for candidates matching a citation.
 
-        The RIS API has no dedicated ``fileNumber`` / ``ecli`` filter,
-        but its ``searchTerm`` full-text query reliably matches both.
-        Candidates are filtered client-side for *exact* file-number /
-        ECLI hits to keep the result list small and unambiguous —
-        without that filter ``searchTerm="VI ZR 127/22"`` returns 651
-        fuzzy matches (verified prod 2026-06-06).
+        Uses the list endpoint's ``fileNumber`` / ``ecli`` filters. The
+        file-number filter matches by prefix (``VI ZR 127`` lists
+        ``VI ZR 127/10``, ``VI ZR 127/11``, ...), so candidates are still
+        filtered client-side to the exact file number. (``searchTerm``,
+        used before, is a full-text search: 680 hits for
+        ``VI ZR 127/22`` on 2026-12-21, the exact one not on page one.)
 
         ``court_hint`` is only applied when it matches a known RIS court
-        code (``court`` filter); arbitrary court names are ignored
-        rather than producing a confusing empty result.
+        code (``court`` filter, any case, so the OLDP slug ``bgh`` works
+        too); arbitrary court names are ignored rather than producing a
+        confusing empty result.
         """
         if not (file_number or ecli):
             raise ValueError("lookup_search requires file_number or ecli")
 
         # Prefer the more specific identifier.
         params: dict = {"size": min(max(int(limit) * 3, 30), MAX_PAGE_SIZE)}
-        params["searchTerm"] = ecli if ecli else file_number
-        if court_hint and court_hint in _RIS_COURT_TYPES:
-            params["court"] = court_hint
+        if ecli:
+            params["ecli"] = ecli
+        else:
+            params["fileNumber"] = file_number
+        court = _RIS_COURT_BY_LOWER.get((court_hint or "").strip().lower())
+        if court:
+            params["court"] = court
 
         data = self._get_json(CASE_LAW_PATH, **params)
         members = data.get("member", [])
@@ -587,6 +598,9 @@ class RISCaseProvider(LookupMixin, RISBaseClient, CaseProvider):
             if len(candidates) >= limit:
                 break
         return candidates
+
+    def lookup_source_url(self, doc_id: str) -> str | None:
+        return case_source_url(self.base_url, doc_id)
 
     def lookup_fetch(self, doc_id: str) -> dict | None:
         """Fetch a full RIS case by ``documentNumber``.

@@ -21,7 +21,7 @@ from oldp_ingestor.providers.failure_tracker import (
     FailureTracker,
     NullFailureTracker,
 )
-from oldp_ingestor.validation import validate_case
+from oldp_ingestor.validation import sanitise_case, validate_case
 from oldp_ingestor.results import (
     check_health,
     format_status_table,
@@ -433,20 +433,8 @@ def cmd_cases(args):
                 break
 
             case_label = case.get("file_number", "?")
-            # Truncate fields to API max lengths
-            for field, max_len in (
-                ("file_number", 100),
-                ("title", 255),
-                ("court_name", 255),
-            ):
-                if (
-                    field in case
-                    and isinstance(case[field], str)
-                    and len(case[field]) > max_len
-                ):
-                    case[field] = case[field][:max_len]
-            # Remove None values (API rejects null for optional fields)
-            case = {k: v for k, v in case.items() if v is not None}
+            # Truncate fields to API max lengths, drop None values
+            case = sanitise_case(case)
 
             # Validate before sending to API
             validation_error = validate_case(case)
@@ -1185,7 +1173,7 @@ def main():
         )
         if sub_name == "search":
             sp.add_argument("--file-number", help="Aktenzeichen to look up")
-            sp.add_argument("--ecli", help="ECLI to look up (RIS only)")
+            sp.add_argument("--ecli", help="ECLI to look up (ris, eu)")
             sp.add_argument(
                 "--court-hint",
                 help="Optional court code to narrow the search (e.g. BGH)",
@@ -1203,6 +1191,72 @@ def main():
                 required=True,
                 help="Provider-specific document id (from a search candidate)",
             )
+
+    lp_batch = lookup_subparsers.add_parser(
+        "batch",
+        help="Look up and ingest a worklist of decisions (JSON Lines); "
+        "skips what OLDP already has, resumable via --state-dir",
+    )
+    lp_batch.add_argument(
+        "--input",
+        required=True,
+        help="Worklist, one JSON object per line with file_number and/or "
+        "ecli plus optional court, date, provider ('-' reads stdin)",
+    )
+    lp_batch.add_argument(
+        "--provider",
+        action="append",
+        choices=_lookup_names,
+        default=[],
+        help="Only work on items of this provider (repeatable; default: all)",
+    )
+    lp_batch.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="Stop after this many items were sent to a provider "
+        "(0 = no limit). Skipped items do not count.",
+    )
+    lp_batch.add_argument(
+        "--request-delay",
+        type=float,
+        default=1.0,
+        help="Delay between upstream requests (default: 1.0)",
+    )
+    lp_batch.add_argument(
+        "--write-delay",
+        type=float,
+        default=0.0,
+        help="Delay in seconds between OLDP API write requests (default: 0.0)",
+    )
+    lp_batch.add_argument(
+        "--max-per-item",
+        type=int,
+        default=3,
+        help="Most decisions to ingest for an item without a date; more "
+        "candidates are reported as ambiguous (default: 3)",
+    )
+    lp_batch.add_argument(
+        "--retry-after-days",
+        type=int,
+        default=90,
+        help="Ask a source again for an item it did not have once that "
+        "answer is this old (default: 90)",
+    )
+    lp_batch.add_argument(
+        "--max-provider-errors",
+        type=int,
+        default=3,
+        help="Stop using a provider for the rest of the run after this "
+        "many errors in a row (0 = never, default: 3)",
+    )
+    lp_batch.add_argument(
+        "--no-check-oldp",
+        dest="check_oldp",
+        action="store_false",
+        default=True,
+        help="Do not ask OLDP for an existing case before searching a source",
+    )
 
     replay_parser = subparsers.add_parser(
         "replay",
@@ -1269,6 +1323,7 @@ def main():
             "search": cli_lookup.cmd_lookup_search,
             "fetch": cli_lookup.cmd_lookup_fetch,
             "ingest": cli_lookup.cmd_lookup_ingest,
+            "batch": cli_lookup.cmd_lookup_batch,
         }
         sub = getattr(args, "lookup_command", None)
         if not sub:

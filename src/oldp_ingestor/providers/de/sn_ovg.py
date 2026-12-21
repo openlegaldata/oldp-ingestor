@@ -15,6 +15,11 @@ import lxml.html
 import requests
 
 from oldp_ingestor.providers.base import CaseProvider
+from oldp_ingestor.providers.lookup import (
+    LookupCapability,
+    LookupMixin,
+    file_number_matches,
+)
 from oldp_ingestor.providers.scraper_common import ScraperBaseClient
 
 logger = logging.getLogger(__name__)
@@ -31,8 +36,13 @@ _HEADING_RE = re.compile(
 )
 _NO_RESULTS = "keine Eintr"  # "Es wurden keine Einträge gefunden!"
 
+# Lookup document id: "<listed file number>::<PDF file stem>". The result
+# list is the only place with the metadata, and it can only be searched by
+# file number, so the id has to carry both.
+_DOC_ID_SEP = "::"
 
-class SnOvgCaseProvider(ScraperBaseClient, CaseProvider):
+
+class SnOvgCaseProvider(LookupMixin, ScraperBaseClient, CaseProvider):
     """Fetches case law from the Sachsen OVG decision database.
 
     One POST to ``answers.php`` (``funkt=search``) with ``datumvon`` /
@@ -66,6 +76,12 @@ class SnOvgCaseProvider(ScraperBaseClient, CaseProvider):
     COVERAGE_COURT_FILTER = {"slugs": ["ovgsn"]}
     COVERAGE_NOTE = "answers.php result rows (one search per range)"
 
+    LOOKUP_CAPABILITY = LookupCapability(
+        keys=("file_number",),
+        court_filter={"slugs": ["ovgsn"]},
+        cost="medium",
+    )
+
     def __init__(
         self,
         date_from: str | None = None,
@@ -81,10 +97,14 @@ class SnOvgCaseProvider(ScraperBaseClient, CaseProvider):
         self.date_to = date_to or ""
         self.limit = limit
 
-    def _search(self, date_from: str, date_to: str) -> list[dict]:
+    def _search(
+        self, date_from: str, date_to: str, file_number: str = ""
+    ) -> list[dict]:
         """POST the search for a day-level date range and parse the result list.
 
         Empty ``date_from`` / ``date_to`` leave that side of the range open.
+        ``file_number`` (``akz``) matches as a substring of the listed file
+        number: ``6 D 4`` also finds ``6 D 41/24``.
 
         Returns one dict per listed decision with ``doc_id`` (PDF file stem),
         ``file_number``, ``type``, ``date`` (ISO), ``area``, ``abstract``
@@ -98,7 +118,7 @@ class SnOvgCaseProvider(ScraperBaseClient, CaseProvider):
             "verfart": "",
             "feldnorm": "",
             "feldgrund": "",
-            "akz": "",
+            "akz": file_number,
             "stichwort": "",
             "datumvon": date_from,
             "datumbis": date_to,
@@ -232,3 +252,74 @@ class SnOvgCaseProvider(ScraperBaseClient, CaseProvider):
         if known:
             logger.info("Skipped %d document(s) already in OLDP", known)
         return cases
+
+    # ------------------------------------------------------------------
+    # Targeted citation-based lookup (LookupMixin)
+    # ------------------------------------------------------------------
+
+    def _lookup_entries(self, file_number: str) -> dict[str, dict]:
+        """Search by file number; return the exact matches by document id."""
+        entries: dict[str, dict] = {}
+        for entry in self._search("", "", file_number=file_number):
+            if not entry["pdf_url"]:
+                continue
+            if not file_number_matches(file_number, entry["file_number"]):
+                continue
+            doc_id = f"{entry['file_number']}{_DOC_ID_SEP}{entry['doc_id']}"
+            self._remember_lookup_entry(doc_id, entry)
+            entries[doc_id] = entry
+        return entries
+
+    def lookup_search(
+        self,
+        file_number: str | None = None,
+        ecli: str | None = None,
+        court_hint: str | None = None,
+        date: str | None = None,
+        limit: int = 10,
+    ) -> list[dict]:
+        """Look up an OVG Bautzen decision by Aktenzeichen (one search)."""
+        if not file_number:
+            raise ValueError(
+                "Sachsen OVG lookup requires file_number (ecli not supported)"
+            )
+        candidates = [
+            {
+                "doc_id": doc_id,
+                "court_name": SN_OVG_COURT_NAME,
+                "file_number": entry["file_number"],
+                "date": entry["date"],
+                "ecli": "",
+                "type": entry["type"],
+                "snippet": (entry["abstract"] or entry["area"] or "")[:200],
+            }
+            for doc_id, entry in self._lookup_entries(file_number).items()
+        ]
+        return candidates[:limit]
+
+    def lookup_source_url(self, doc_id: str) -> str | None:
+        entry = self._recall_lookup_entry(doc_id)
+        if entry:
+            return entry["pdf_url"]
+        _, sep, stem = doc_id.rpartition(_DOC_ID_SEP)
+        return f"{SN_OVG_BASE_URL}/documents/{stem}.pdf" if sep else None
+
+    def lookup_fetch(self, doc_id: str) -> dict | None:
+        """Fetch a decision by the document id of a search candidate.
+
+        Uses the listing entry kept by :meth:`lookup_search`; in a new
+        process the search is repeated with the file number in the id.
+        Then one PDF download.
+        """
+        entry = self._recall_lookup_entry(doc_id)
+        if entry is None:
+            listed, sep, _stem = doc_id.rpartition(_DOC_ID_SEP)
+            if not sep:
+                raise ValueError(f"Not a Sachsen OVG document id: {doc_id!r}")
+            # Joined proceedings list several numbers; any one finds the row.
+            first = listed.split(",")[0].strip()
+            entry = self._lookup_entries(first).get(doc_id)
+            if entry is None:
+                return None
+        case, _permanent = self._build_case(entry)
+        return case
